@@ -18,6 +18,7 @@ static class Where
     static string Near(string f) { var own = Path.Combine(Paths.Models, f); if (File.Exists(own)) return own; var with = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "models", f)); return File.Exists(with) ? with : own; }
     public static string Kws(string f) => Near(Path.Combine("audio", "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01", f));
     public static string Kokoro(string f) => Path.Combine(Paths.Models, "audio", "kokoro-multi-lang-v1_0", f);
+    public static string Spanish => Path.GetDirectoryName(Audio(Path.Combine("vosk-model-small-es-0.42", "README")))!;
 }
 
 /// <summary>Cleans, finds and cuts out speech. Runs on one thread, on 32 ms frames.</summary>
@@ -28,8 +29,12 @@ public sealed class Ears : IDisposable
     public event Action? Started; public event Action<float[]>? Paused; public event Action? Resumed; public event Action<float[]>? Finished; public event Action? Woken; public bool Wake { get; private set; }
 
     /// <param name="pause">Silence that ends a turn. Shorter feels quicker but cuts people off.</param>
-    public Ears(bool denoise, float pause = .55f)
+    readonly string? spanishKeyword;
+    SpanishWake? spanish;
+    public string Detector => spanish != null ? "vosk-es" : _spot != null ? "sherpa" : "off";
+    public Ears(bool denoise, float pause = .55f, string? spanishKeyword = null)
     {
+        this.spanishKeyword = spanishKeyword;
         var v = new VadModelConfig { SampleRate = Mic.Rate, NumThreads = 1 }; v.SileroVad.Model = Where.Audio("silero_vad.onnx"); v.SileroVad.Threshold = .5f; v.SileroVad.MinSilenceDuration = .22f; _pause = pause; v.SileroVad.MinSpeechDuration = .1f; v.SileroVad.MaxSpeechDuration = 25; v.SileroVad.WindowSize = Mic.Frame; _vad = new(v, 40);
         if (denoise) { var d = new OnlineSpeechDenoiserConfig(); d.Model.Gtcrn.Model = Where.Audio("gtcrn_simple.onnx"); d.Model.NumThreads = 1; _clean = new(d); }
     }
@@ -39,7 +44,13 @@ public sealed class Ears : IDisposable
 
     public void EnableWake(bool on)
     {
-        Wake = on; if (!on || _spot != null) return;
+        if (Wake && !on) spanish?.Reset();
+        Wake = on; if (!on || _spot != null || spanish != null) return;
+        if (!string.IsNullOrWhiteSpace(spanishKeyword) && Directory.Exists(Where.Spanish))
+        {
+            try { spanish = new(Where.Spanish, spanishKeyword); return; }
+            catch (Exception ex) { Log.Info("Spanish wake unavailable: " + ex.GetType().Name); }
+        }
         var c = new KeywordSpotterConfig { MaxActivePaths = 6, KeywordsScore = Boost, KeywordsThreshold = Sure }; c.FeatConfig.SampleRate = Mic.Rate; c.FeatConfig.FeatureDim = 80; c.ModelConfig.Transducer.Encoder = Where.Kws("encoder-epoch-12-avg-2-chunk-16-left-64.int8.onnx"); c.ModelConfig.Transducer.Decoder = Where.Kws("decoder-epoch-12-avg-2-chunk-16-left-64.onnx"); c.ModelConfig.Transducer.Joiner = Where.Kws("joiner-epoch-12-avg-2-chunk-16-left-64.int8.onnx"); c.ModelConfig.Tokens = Where.Kws("tokens.txt"); c.ModelConfig.NumThreads = 1;
         // The library reads the names once, from a file (handed over in memory they lose their accents), so the file is this moment's own.
         var file = Path.Combine(Path.GetTempPath(), $"itachi-names-{Guid.NewGuid():n}.txt"); File.WriteAllText(file, Names(), new UTF8Encoding(false)); c.KeywordsFile = file;
@@ -73,8 +84,13 @@ public sealed class Ears : IDisposable
             _wake.AcceptWaveform(Mic.Rate, frame);
             while (_spot.IsReady(_wake)) { _spot.Decode(_wake); if (_spot.GetResult(_wake).Keyword.Length > 0) { _spot.Reset(_wake); Woken?.Invoke(); } }
         }
-        if (wakeOnly) return;
+        if (wakeOnly)
+        {
+            if (Wake && spanish?.Hear(frame, false) == true) Woken?.Invoke();
+            return;
+        }
         _vad.AcceptWaveform(frame); while (!_vad.IsEmpty()) _vad.Pop(); var now = _vad.IsSpeechDetected(); _past.AddRange(frame);
+        if (Wake && spanish?.Hear(frame, !now && _was) == true) Woken?.Invoke();
         if (now && !_was) { if (_from < 0) _from = Math.Max(0, _past.Count - Mic.Rate * 55 / 100); else if (_quiet > 0) Resumed?.Invoke(); _quiet = 0; } // the detector needs a moment, so reach back for the first word
         _hot = now ? _hot + 1 : 0; if (_hot == 1) Started?.Invoke();
         if (!now && _was) { _quiet = Mic.Rate * 22 / 100; Paused?.Invoke(Cut()); } else if (!now && _from >= 0) _quiet += frame.Length;
@@ -82,9 +98,9 @@ public sealed class Ears : IDisposable
         if (_from < 0 && _past.Count > Mic.Rate * 2) _past.RemoveRange(0, _past.Count - Mic.Rate); _was = now;
     }
     float[] Cut() => [.. _past.Skip(_from).SkipLast(Math.Max(0, _quiet - Mic.Rate * 15 / 100))];
-    public void Reset() { _vad.Reset(); _hot = _quiet = 0; _was = false; _from = -1; _keep.Clear(); _past.Clear(); }
+    public void Reset() { spanish?.Reset(); _vad.Reset(); _hot = _quiet = 0; _was = false; _from = -1; _keep.Clear(); _past.Clear(); }
     public bool Hearing => _was;
-    public void Dispose() { _vad.Dispose(); _clean?.Dispose(); _wake?.Dispose(); _spot?.Dispose(); }
+    public void Dispose() { _vad.Dispose(); _clean?.Dispose(); spanish?.Dispose(); _wake?.Dispose(); _spot?.Dispose(); }
 }
 
 public sealed record Heard(string Text, string Lang, double Ms);

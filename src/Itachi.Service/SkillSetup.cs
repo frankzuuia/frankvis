@@ -99,7 +99,7 @@ internal sealed partial class SkillLibrary
                 status = State(x, language.StartsWith("es", StringComparison.OrdinalIgnoreCase)),
                 x.Detail
             }),
-            withoutCurrentChecks = CheckedUtc == null ? Summary : null
+            withoutCurrentChecks = Checks.Length == 0 ? Summary : null
         };
     }
 
@@ -118,7 +118,7 @@ internal sealed partial class SkillLibrary
             finally { setup.Release(); }
             Receipt? fresh = null;
             var summary = guide.Name + " · solo guía, sin inventario de dependencias verificable";
-            if (prior is { IncludeTools: true, Needs.Length: > 0 })
+            if (prior is { IncludeTools: true })
             {
                 try
                 {
@@ -141,14 +141,24 @@ internal sealed partial class SkillLibrary
         return [.. items];
     }
 
-    internal async Task<Receipt> Provision(Kernel kernel, Plan plan, bool include, bool install, CancellationToken c)
+    internal Display SavedPlans() => new([.. Installed().OrderBy(g => g.Name, StringComparer.OrdinalIgnoreCase)
+        .Select(g => Status(g) is { } receipt ? new Plan(g, receipt.Needs) : null).OfType<Plan>()],
+        Guid.Empty, DateTime.UtcNow.AddMinutes(10));
+
+    internal async Task<Receipt> Provision(Kernel kernel, Plan plan, bool include, bool install, CancellationToken c, bool reinstall = false)
     {
         await setup.WaitAsync(c);
         try
         {
             c.ThrowIfCancellationRequested();
             var guide = plan.Guide;
-            if (install)
+            if (reinstall)
+            {
+                if (!install || !Installed().Contains(guide) || Status(guide) is not { } reviewed ||
+                    reviewed.Digest != plan.Digest) throw new InvalidOperationException("Cambió el plan revisado.");
+                if (!include) return reviewed;
+            }
+            else if (install)
             {
                 var saved = Install(guide);
                 if (!saved.Verified) throw new IOException(saved.Message);
@@ -201,7 +211,7 @@ internal sealed partial class SkillLibrary
             c.ThrowIfCancellationRequested();
             try
             {
-                var result = await Provision(k, plan, selection.IncludeTools, true, c);
+                var result = await Provision(k, plan, selection.IncludeTools, true, c, selection.Saved);
                 notes.Add(result.Summary);
                 complete &= result.Complete || !selection.IncludeTools;
             }

@@ -1228,6 +1228,12 @@ public sealed partial class McpHub : IDisposable
             return [.. _entries.Values.Where(e => e.State == "ready" && !e.Spec.Disabled).SelectMany(e => e.Tools)];
     }
 
+    internal (int Connected, int Configured) Connections()
+    {
+        lock (_gate)
+            return (_entries.Values.Count(e => !e.Spec.Disabled && e.State == "ready" && e.Session?.Alive == true), _entries.Count);
+    }
+
     public object StatusReport()
     {
         lock (_gate)

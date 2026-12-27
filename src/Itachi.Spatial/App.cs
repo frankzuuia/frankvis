@@ -301,7 +301,10 @@ public sealed partial class App : IDisposable
 
     string Report()
     {
-        var f = _frames.ToArray(); _frames.Clear(); Array.Sort(f); var at = string.Join(" ", _panels.Select(p => $"{p.Id}@{p.X.V:0},{p.Y.V:0},{p.W:0}x{p.H:0}")); var mem = $"hud={_hud}, hidden={_hidden}, online={_online}, held={_held}, red={_eye.Red:0.00}, original={_e.Original}; working set {Environment.WorkingSet / 1048576} MB, processor time {Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds:0} ms";
+        string Counts() => Of("links") is LinksPanel { Data: { } data }
+            ? $"accounts={data.Accounts.Count(x => x.State == "connected")}/{data.Accounts.Length}, mcp={data.Mcp.Ready}/{data.Mcp.Total}, skills={data.Skills.Ready}/{data.Skills.Total}"
+            : "accounts=offline";
+        var f = _frames.ToArray(); _frames.Clear(); Array.Sort(f); var at = string.Join(" ", _panels.Select(p => $"{p.Id}@{p.X.V:0},{p.Y.V:0},{p.W:0}x{p.H:0}")); var mem = $"{Counts()}, hud={_hud}, hidden={_hidden}, online={_online}, held={_held}, red={_eye.Red:0.00}, original={_e.Original}; working set {Environment.WorkingSet / 1048576} MB, processor time {Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds:0} ms";
         return f.Length < 5 ? $"frames {f.Length}; {at}; {mem}" : $"frames {f.Length}; median {f[f.Length / 2]:0.00} ms; p95 {f[(int)(f.Length * .95)]:0.00}; p99 {f[(int)(f.Length * .99)]:0.00}; max {f[^1]:0.00}; over 12 ms {f.Count(x => x > 12)}; {at}; {mem}";
     }
 

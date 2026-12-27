@@ -187,9 +187,13 @@ public static class Router
         return null;
     }
 
+    static readonly Regex ShowBraveRx = new(@"^(?:por favor,? )?(?:mu[eé]strame|muestra|ens[eé]ñame|trae(?:me| al frente)?|pon) (?:la ventana de |el navegador )?brave(?: al frente| en primer plano)?(?: por favor)?[.!]*$", O);
+
     public static Intent? Read(string text)
     {
         var stripped = Strip(text);
+        if (ShowBraveRx.IsMatch(stripped))
+            return new("app.open", "es", new() { ["app"] = "Brave" });
         if (Edit(stripped) is { } edit) return edit;
         var namedApp = NamedAppRx.Match(stripped);
         if (namedApp.Success && !Chain.IsMatch(stripped) && !Join.IsMatch(namedApp.Groups["app"].Value))

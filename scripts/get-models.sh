@@ -18,6 +18,12 @@ if [[ $WHAT == small || $WHAT == core || $WHAT == all ]]; then
   S=$GH/k2-fsa/sherpa-onnx/releases/download
   get $S/asr-models/silero_vad.onnx $M/audio/silero_vad.onnx
   get $S/speech-enhancement-models/gtcrn_simple.onnx $M/audio/gtcrn_simple.onnx
+  es=vosk-model-small-es-0.42
+  if [[ ! -s $M/audio/$es/am/final.mdl ]]; then
+    get "https://alphacephei.com/vosk/models/$es.zip" "$M/tmp/$es.zip" &&
+      echo "09b239888f633ef2f0b4e09736e3d9936acfd810bc65d53fad45261762c6511f  $M/tmp/$es.zip" | sha256sum -c - &&
+      unzip -oq "$M/tmp/$es.zip" -d "$M/audio" || exit 1
+  fi
   get $S/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2 $M/tmp/kws.tar.bz2 && tar -xjf $M/tmp/kws.tar.bz2 -C $M/audio
 fi
 if [[ $WHAT == core || $WHAT == all ]]; then

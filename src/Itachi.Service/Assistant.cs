@@ -428,6 +428,12 @@ public sealed partial class Assistant(Kernel k)
             case "app.open":
             {
                 var a = i["app"]!;
+                if (i["installed"] == null && Sites.ContainsKey(a) &&
+                    await FocusExisting(a, text, g, c, null) is { } focusedSite)
+                {
+                    if (focusedSite.Ok && focusedSite.Approval == null) Apps.RememberFocused(a);
+                    return focusedSite;
+                }
                 if (i["navigate"] != null && Desk.Working() is { } active)
                 {
                     var view = await k.Hands.Look(active.Handle, c);
@@ -446,7 +452,12 @@ public sealed partial class Assistant(Kernel k)
                 var s = i["site"]!;
                 var url = Sites.GetValueOrDefault(s, s);
                 var brave = i["browser"] == "brave";
-                return await Act("url.open", new { host = url, browser = i["browser"] }, brave ? $"Abrir {s} en Brave" : $"Open {s}", text, x => k.Hands.Browse(url, x, brave), g, c: c);
+                var fresh = i["new_tab"] != null;
+                if (!fresh && Sites.ContainsKey(s) && (await HandsService.ListTabs(c)).Any(t =>
+                    (!brave || t.Browser.Equals("brave", StringComparison.OrdinalIgnoreCase)) && HandsService.TabMatches(t.Title, s)))
+                    return await Act("window.manage", new { app = i["browser"], tab = s }, $"Mostrar {s}", text,
+                        x => HandsService.SwitchTab(s, brave ? "brave" : "", x), g, c: c);
+                return await Act("url.open", new { host = url, browser = i["browser"] }, brave ? $"Abrir {s} en Brave" : $"Open {s}", text, x => k.Hands.Browse(url, x, brave, fresh), g, c: c);
             }
             case "web.answer":
                 return await Apps.Recall(text, g, c) ?? await Search.Answer(i["query"]!, g, c);
@@ -666,6 +677,32 @@ public sealed class Run
     DateTime completedAt;
     internal volatile string? Literal;
     internal bool LiveInventory { get; init; }
+    internal string? LastOperation { get; set; }
+    internal string? LastReport { get; set; }
+    (Guid Turn, string Words, Task<string> Result)? decision;
+    internal Task<string> Operation(Cortex cortex, CancellationToken c)
+    {
+        lock (_gate)
+        {
+            var request = OwnerInstruction;
+            if (decision is { } prior && prior.Turn == InstructionId && prior.Words == request)
+                return prior.Result.WaitAsync(c);
+            var task = cortex.OwnerOperation(request, LastOperation, c);
+            decision = (InstructionId, request, task);
+            return task;
+        }
+    }
+    readonly Dictionary<string, Lazy<Task<string>>> once = new();
+    internal Task<string> OncePerInstruction(Guid turn, string operation, Func<Task<string>> perform)
+    {
+        Lazy<Task<string>> job;
+        lock (_gate)
+        {
+            if (turn != InstructionId || OwnerInstruction.Length == 0) throw new OperationCanceledException();
+            if (!once.TryGetValue(operation, out job!)) once.Add(operation, job = new(perform));
+        }
+        return job.Value;
+    }
     internal string? InventoryLiteral { get; private set; }
     readonly Queue<string> reports = new();
     internal string StartInventory(string report)
@@ -701,6 +738,7 @@ public sealed class Run
                     InventoryLiteral = null;
                     reports.Clear();
                     InstructionId = Guid.NewGuid();
+                    once.Clear();
                     _rowActions.Clear();
                     Guard.Reset();
                 }
@@ -800,6 +838,18 @@ public sealed class Run
     /// <summary>The window this request is about: the one just opened, or the one last looked at.</summary>
     public nint Window; public DateTime WindowAt;
     public void On(nint h) { Window = h; WindowAt = DateTime.UtcNow; }
+    internal async Task<Outcome> FollowOpening(Task<Outcome> opening)
+    {
+        var turn = InstructionId;
+        var result = await opening;
+        if (result.Ok && result.Verified && result.Approval == null &&
+            Desk.Front() is { } target && !Desk.Own.Contains(target.Pid) && Desk.InFront(target) &&
+            !HandsService.IsPrivateBrowserWindow(target.App, target.Title))
+        {
+            lock (_gate) if (turn == InstructionId) On(target.Handle);
+        }
+        return result;
+    }
     /// <summary>Something other than the window in front was read, such as a page or a mail, so nothing may be pressed on the strength of it.</summary>
     public bool Foreign; public int Presses;
     public bool Tainted, Private; public int Verified, Failed, Unconfirmed; public string? Why; readonly HashSet<string> _given = new(StringComparer.OrdinalIgnoreCase);

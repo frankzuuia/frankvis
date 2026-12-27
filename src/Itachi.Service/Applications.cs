@@ -82,6 +82,19 @@ public sealed partial class Assistant
         Offer([]);
     }
 
+    internal async Task<Reply> FocusResolved(Win32Window open, string text, string lang, CancellationToken c, Run? run)
+    {
+        async Task<Outcome> Focus(CancellationToken token)
+        {
+            var ok = await Desk.Present(open, token);
+            return new(ok, ok ? $"{Desk.Name(open)} está al frente." : $"No pude traer {Desk.Name(open)} al frente.", ok);
+        }
+        var result = await Act("window.manage", new { app = open.App, op = "front" },
+            $"Mostrar {Desk.Name(open)}", text, Focus, lang, run == null ? Origin.Owner : Origin.Model, c: c);
+        if (result.Ok && result.Approval == null && Desk.InFront(open)) run?.On(open.Handle);
+        return result;
+    }
+
     internal async Task<Reply?> FocusExisting(string name, string text, string lang, CancellationToken c, Run? run)
     {
         if (HandsService.InputArmed && !string.IsNullOrWhiteSpace(text) && !Onscreen.Denied(text) &&
@@ -90,19 +103,10 @@ public sealed partial class Assistant
             var open = Desk.Find(name);
             if (open != null && !HandsService.IsPrivateBrowserWindow(open.App, open.Title) && (AppMatch.Norm(open.App) == AppMatch.Norm(name) ||
                 AppMatch.Score(name, Desk.Name(open)) >= .9))
-            {
-                async Task<Outcome> Focus(CancellationToken token)
-                {
-                    if (Desk.Of(open.Handle).Pid != open.Pid) return new(false, "La ventana cambió.");
-                    var ok = await Desk.Focus(open.Handle, token) &&
-                        Desk.Front() is { Minimized: false } front && front.Handle == open.Handle;
-                    return new(ok, ok ? $"{Desk.Name(open)} está al frente." : $"No pude traer {Desk.Name(open)} al frente.", ok);
-                }
-                var result = await Act("window.manage", new { app = open.App, op = "front" },
-                    $"Mostrar {Desk.Name(open)}", text, Focus, lang, run == null ? Origin.Owner : Origin.Model, c: c);
-                if (result.Ok && result.Approval == null) run?.On(open.Handle);
-                return result;
-            }
+                return await FocusResolved(open, text, lang, c, run);
+            var titles = Desk.All().Where(w => !Desk.Own.Contains(w.Pid) && !HandsService.Browser(w.Handle) &&
+                HandsService.DocumentTitle(w.Title, name)).Take(2).ToArray();
+            if (titles.Length == 1) return await FocusResolved(titles[0], text, lang, c, run);
             var tabs = (await HandsService.ListTabs(c)).Where(t => HandsService.TabMatches(t.Title, name))
                 .OrderByDescending(t => t.ActiveWindow).ThenBy(t => t.Minimized).ToArray();
             if (tabs.Length != 0)
@@ -129,7 +133,8 @@ public sealed partial class Assistant
         if (resolved.Response != null) return resolved.Response;
         Task<Reply> Launch(Applications.Selection app, CancellationToken token) =>
             Act("app.launch", new { app = app.Name, target = app.Target?.Identity }, $"Open {app.Name}", text,
-                x => Apps.Execute(app, x), lang, run == null ? Origin.Owner : Origin.Model, run?.Tainted ?? false, c: token, foreign: run?.Foreign ?? false);
+                x => run == null ? Apps.Execute(app, x) : run.FollowOpening(Apps.Execute(app, x)),
+                lang, run == null ? Origin.Owner : Origin.Model, run?.Tainted ?? false, c: token, foreign: run?.Foreign ?? false);
         if (resolved.App is { } found)
             return await (run == null ? Launch(found, c) : run.OncePerApplication(found.Key, () => Launch(found, c)));
 
@@ -145,7 +150,8 @@ public sealed partial class Assistant
     {
         var selection = new Applications.Selection(shortcut.Name, shortcut);
         Task<Reply> Launch() => Act("app.launch", new { app = selection.Name, target = shortcut.Identity }, $"Open {selection.Name}", text,
-            x => Apps.Execute(selection, x), lang, run == null ? Origin.Owner : Origin.Model, run?.Tainted ?? false, c: c, foreign: run?.Foreign ?? false);
+            x => run == null ? Apps.Execute(selection, x) : run.FollowOpening(Apps.Execute(selection, x)),
+            lang, run == null ? Origin.Owner : Origin.Model, run?.Tainted ?? false, c: c, foreign: run?.Foreign ?? false);
         return run == null ? Launch() : run.OncePerApplication(selection.Key, Launch);
     }
 }

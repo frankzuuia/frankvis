@@ -90,6 +90,7 @@ public sealed partial class ApplicationResolutionTests
 
     [Theory]
     [InlineData("Jarvis, apágate.", true)]
+    [InlineData("Jarvis. Apágate.", true)]
     [InlineData("Jarvis apagate", true)]
     [InlineData("Apágate.", true)]
     [InlineData("No te apagues.", false)]

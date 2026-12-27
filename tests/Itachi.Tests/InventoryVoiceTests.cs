@@ -232,14 +232,24 @@ public sealed partial class ApplicationResolutionTests
             await answered.Task.WaitAsync(timeout.Token);
             var section = history.Take();
             var expected = Assert.IsType<string>(run.InventoryLiteral);
-            if (!Conversation.MatchesInventory(expected, section))
+            var retried = false;
+            while (!Conversation.MatchesInventory(expected, section))
             {
-                output.WriteLine("Rejected before playback: " + section);
-                audio = 0;
+                var rest = Conversation.RemainingReading(expected, section);
+                if (rest == null)
+                {
+                    if (retried) break;
+                    retried = true;
+                    output.WriteLine("Rejected before playback: " + section);
+                    section = "";
+                    audio = 0;
+                }
                 answered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                await session.Tell(Conversation.LiteralRequest(SkillLibrary.ForSpeech(expected)));
+                await session.Tell(Conversation.LiteralRequest(SkillLibrary.ForSpeech(rest ?? expected)));
                 await answered.Task.WaitAsync(timeout.Token);
-                section = history.Take();
+                var fragment = history.Take();
+                if (string.IsNullOrWhiteSpace(fragment)) break;
+                section += fragment;
             }
             output.WriteLine("Expected=" + expected + " transcript=" + section);
             Assert.True(Conversation.MatchesInventory(expected, section), section);

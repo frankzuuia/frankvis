@@ -206,11 +206,11 @@ public sealed partial class Assistant
     async Task<Reply> Window(Intent i, string text, string g, CancellationToken c)
     {
         var op = i["op"]!.ToLowerInvariant();
-        if (op == "show" || i["app"] == null) return await Act("window.manage", new { desktop = true }, "Show the desktop", text, async _ => new(await Arrange.Desktop(true), L(g, "Here's your desktop.", "Desktop.", "डेस्कटॉप।"), true), g, undo: async () => new(await Arrange.Desktop(false), ""), c: c);
+        if (i["app"] == null) return await Act("window.manage", new { desktop = true }, "Show the desktop", text, async _ => new(await Arrange.Desktop(true), L(g, "Here's your desktop.", "Desktop.", "डेस्कटॉप।"), true), g, undo: async () => new(await Arrange.Desktop(false), ""), c: c);
         var what = i["app"]!; var here = Regex.IsMatch(what, @"^(esta ventana|ventana|aplicación|programa|this|it|that|app|program|application|window|this one|current( one)?|ye|yeh|ise)$", RegexOptions.IgnoreCase); var w = here ? Desk.Front() : Desk.Find(what); if (w != null && Desk.Own.Contains(w.Pid)) w = null;
         if (w == null)
         {
-            if (op is "switch to" or "bring up" or "focus on" or "focus" or "to the front" or "forward") return await Act("app.launch", new { app = what }, $"Open {what}", text, x => k.Hands.Open(what, x), g, c: c);
+            if (op is "show" or "switch to" or "bring up" or "focus on" or "focus" or "to the front" or "forward") return await OpenApplication(what, text, g, c);
             return new(here ? L(g, "No window of yours is in front.", "Saamne koi window nahi hai.", "सामने कोई विंडो नहीं है।") : L(g, $"{what} isn't open.", $"{what} khula nahi hai.", $"{what} खुला नहीं है।"), null, g, Ok: false);
         }
         var name = Desk.Name(w); var h = w.Handle; Task<Reply> Manage(string kind, string summary, Func<CancellationToken, Task<Outcome>> f, bool back = true) => Act("window.manage", new { app = name, op = kind }, summary, text, f, g, undo: back ? async () => new(await Desk.Restore(h), "") : null, c: c);
@@ -219,8 +219,16 @@ public sealed partial class Assistant
         if (op == "hide" || op.StartsWith("mini") || op.StartsWith("मिनि")) return await Manage("minimize", $"Minimise {name}", async x => new(await Desk.Minimize(h, x), L(g, $"{name} is out of the way.", $"{name} minimise ho gaya.", $"{name} मिनिमाइज़ हो गया।"), true));
         if (op.StartsWith("maxi")) return await Manage("maximize", $"Maximise {name}", async x => new(await Arrange.Maximize(h, x), L(g, $"{name} fills the screen.", $"{name} maximise ho gaya.", $"{name} बड़ा हो गया।"), true));
         if (op is "left" or "right") return await Manage(op, $"Put {name} on the {op}", async x => { var ok = await Arrange.Half(h, op == "left", x); return new(ok, ok ? L(g, $"{name} is on the {op}.", $"{name} {op} par hai.", $"{name} {op} पर है।") : $"{name} wouldn't move.", ok); });
-        if (op == "restore") return await Manage(op, $"Restore {name}", async x => new(await Desk.Restore(h, x), $"{name} is back.", true), false);
-        return await Act("app.launch", new { app = name }, $"Bring {name} to the front", text, async x => { var ok = await Desk.Focus(h, x); return new(ok, ok ? L(g, $"{name} is in front.", $"{name} saamne hai.", $"{name} सामने है।") : $"Windows wouldn't let me bring {name} forward.", ok); }, g, c: c);
+        if (op == "restore") return await Manage(op, $"Restore {name}", async x =>
+        {
+            var ok = await Desk.Restore(h, x);
+            return new(ok, ok ? $"{name} está al frente." : $"No pude traer {name} al frente.", ok);
+        }, false);
+        return await Act("app.launch", new { app = name }, $"Mostrar {name}", text, async x =>
+        {
+            var ok = await Desk.Present(w, x);
+            return new(ok, ok ? $"{name} está al frente." : $"No pude traer {name} al frente.", ok);
+        }, g, c: c);
     }
 
     async Task<Reply> Power(string op, string text, string g, CancellationToken c)

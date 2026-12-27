@@ -165,11 +165,10 @@ public sealed partial class HandsService
                 if (titles?.Any(t => TabMatches(t, target)) != true && (!w.Minimized || titles?.Count > 0)) continue;
             }
             matched = true;
-            if (!await Desk.Focus(w.Handle, c)) continue;
+            if (!await Desk.Present(w, c)) continue;
             focused = true;
-            if (await ShowTab(w.Handle, target, c))
+            if (await ShowTab(w.Handle, target, c) && Desk.InFront(w))
                 return new(true, $"{target} está al frente en {w.App}.", true);
-            break;
         }
         if (matched) return new(false, focused
             ? $"Encontré la ventana, pero no pude confirmar la pestaña {target} al frente."

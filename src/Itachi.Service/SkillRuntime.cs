@@ -77,7 +77,8 @@ internal static class SkillRuntime
     {
         var stem = Path.GetFileNameWithoutExtension(name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name : name + ".exe");
         if (stem.Equals("node", StringComparison.OrdinalIgnoreCase) && File.Exists(BundledNode)) return BundledNode;
-        if (stem.Equals("python", StringComparison.OrdinalIgnoreCase) && File.Exists(BundledPython)) return BundledPython;
+        if ((stem.Equals("python", StringComparison.OrdinalIgnoreCase) || stem.Equals("python3", StringComparison.OrdinalIgnoreCase)) &&
+            File.Exists(BundledPython)) return BundledPython;
         var exe = stem + ".exe";
         foreach (var hive in new[] { "HKEY_CURRENT_USER", "HKEY_LOCAL_MACHINE" })
             if (Registry.GetValue(hive + @"\SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\" + exe, "", null)
@@ -167,25 +168,43 @@ internal static class SkillRuntime
         return process.Exit == 0;
     }
 
+    internal static bool MatchesMcp(string id, string server, string name, string qualified) =>
+        new[] { server, name, qualified }.Contains(id, StringComparer.OrdinalIgnoreCase);
+    internal static bool MatchesAccount(string name, string id, string label) =>
+        id.Equals(name, StringComparison.OrdinalIgnoreCase) || label.Equals(name, StringComparison.OrdinalIgnoreCase);
+
     internal static async Task<Check> CheckOne(Kernel k, Requirement r, string folder, bool install, CancellationToken c)
     {
         Check Result(bool ok, string detail) => new(r.Kind, r.Name, ok, detail);
         try
         {
-            if (r.Kind == "connection")
-                return Result(false, "No se comprobó la sesión desde Jarvis. Se desconoce si está conectada.");
-            if (r.Kind == "mcp")
+            c.ThrowIfCancellationRequested();
+            if (r.Kind is "connection" or "mcp")
             {
-                var ready = k.Mcp.ReadyTools().Where(t => new[] { t.Server, t.Name, t.QualifiedName }
-                    .Contains(r.Name, StringComparer.OrdinalIgnoreCase)).Select(t => t.QualifiedName).ToArray();
-                return ready.Length > 0 ? Result(true, string.Join(", ", ready)) :
-                    Result(false, "Falta una conexión verificada en Jarvis. Puede requerir un complemento o iniciar sesión.");
+                var ready = k.Mcp.ReadyTools().Where(t => MatchesMcp(r.Name, t.Server, t.Name, t.QualifiedName))
+                    .Select(t => t.QualifiedName).ToArray();
+                if (ready.Length != 0) return Result(true, "Herramientas anunciadas por el servidor activo: " + string.Join(", ", ready));
+                if (r.Kind == "connection" && k.Connectors is { } connectors)
+                {
+                    var account = connectors.All.FirstOrDefault(x => MatchesAccount(r.Name, x.Id, x.Name));
+                    if (account != null)
+                    {
+                        var synced = account.Missing() == null && connectors.State(account.Id) == "connected";
+                        return Result(synced, synced ? "Última sincronización correcta." : "Falta una sincronización autenticada.");
+                    }
+                }
+                return Result(false, "Sin sesión compatible registrada en Jarvis. La sesión de Codex no acredita este complemento.");
             }
-            if (r.Kind == "manual") return Result(false, "Sin prueba disponible. Se desconoce si hace falta para la función solicitada.");
+            if (r.Kind == "manual") return Result(false, "Este requisito no tiene un verificador registrado.");
             if (!PackageName(r.Kind, r.Name)) return Result(false, "Identificador inválido.");
             if (r.Kind == "program")
             {
                 var exe = ProgramPath(r.Name);
+                if (exe != null && (exe == BundledPython || exe == BundledNode))
+                {
+                    var runtime = await Invoke(exe, ["--version"], Dependencies, c);
+                    return Result(runtime.Exit == 0 && runtime.Output.Length > 0, "Versión local: " + runtime.Output);
+                }
                 if (exe != null) return Result(true, "Se detectó " + Path.GetFileName(exe) + " en el disco. La prueba de funcionamiento quedó sin ejecutar.");
                 return Result(false, "Aplicación no localizada en el sistema. Se volverá a comprobar al verificar.");
             }

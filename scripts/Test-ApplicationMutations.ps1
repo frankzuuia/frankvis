@@ -1,4 +1,4 @@
-param([switch]$Focus, [switch]$Desktop, [switch]$Chat, [switch]$Skills, [switch]$Inventory, [switch]$Destination)
+param([switch]$Focus, [switch]$Desktop, [switch]$Chat, [switch]$Skills, [switch]$Inventory, [switch]$Destination, [switch]$Recovery, [switch]$Foreground, [switch]$Adaptive)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Split-Path $PSScriptRoot)).Path
@@ -99,6 +99,33 @@ if ($Inventory) {
         @('SkillSetup.cs', 'fresh = await Provision(kernel, new(guide, prior.Needs), true, false, c);', 'fresh = prior;', 'Inventory_real_receipts'),
         @('SkillSetup.cs', 'prior.Digest != plan.Digest', 'prior.Digest == plan.Digest', 'Inventory_real_receipts'),
         @('SkillRuntime.cs', 'return Result(false, "No se comprobó la sesión', 'return Result(true, "No se comprobó la sesión', 'Inventory_real_receipts')
+    )
+}
+if ($Recovery) {
+    $env:JARVIS_INVENTORY_QA = (Resolve-Path -LiteralPath (Join-Path $root 'data')).Path
+    $specs = @(
+        @('AccountSummary.cs', 'exit == 0 && result.Trim()', 'result.Trim()', 'Recovery_session_requires_explicit_success'),
+        @('AccountSummary.cs', 'receipt.Checks.Any(x => x.Ready && !string.IsNullOrWhiteSpace(x.TestedTool))', 'receipt.Checks.Any(x => x.Ready)', 'Recovery_real_accounts_and_receipts'),
+        @('Assistant.cs', 'if (turn != InstructionId || OwnerInstruction.Length == 0)', 'if (OwnerInstruction.Length == 0)', 'Recovery_minimize_is_bound'),
+        @('Assistant.cs', 'return job.Value;', 'return perform();', 'Recovery_minimize_is_bound'),
+        @('Voice\Conversation.cs', 'comparison.Compare(command, binding.Trim()', 'comparison.Compare(words, binding.Trim()', 'Desktop_exit_binding_is_exact')
+    )
+}
+if ($Adaptive) {
+    $specs = @(
+        @('SkillDiscovery.cs', 'name is not "." and not ".." &&', 'true &&', 'Adaptive_validation'),
+        @('SkillDiscovery.cs', '!InlineSearch.ContainsSecretOrPath(topic)', 'true', 'Adaptive_validation'),
+        @('SkillDiscovery.cs', 'u.IsDefaultPort &&', 'true &&', 'Adaptive_validation'),
+        @('SkillDiscovery.cs', 'u.Scheme == Uri.UriSchemeHttps', 'true', 'Adaptive_validation'),
+        @('SkillDiscovery.cs', 'u.Query.Length == 0', 'true', 'Adaptive_validation')
+    )
+}
+if ($Foreground) {
+    $specs = @(
+        @('..\Itachi.Hands\BrowserFocus.cs', 'actual.PathAndQuery == expected.PathAndQuery', 'true', 'Foreground_destination_requires_the_exact_page'),
+        @('..\Itachi.Hands\BrowserFocus.cs', 'actual.IdnHost.Equals(expected.IdnHost, StringComparison.OrdinalIgnoreCase)', 'true', 'Foreground_destination_requires_the_exact_page'),
+        @('..\Itachi.Hands\Daily.cs', 'caption.Equals(part, StringComparison.OrdinalIgnoreCase)', 'caption.Contains(part, StringComparison.OrdinalIgnoreCase)', 'Foreground_title_rejects_substrings'),
+        @('..\Itachi.Hands\Win.cs', 'if (target.Pid == 0 || Own.Contains(target.Pid)) return false;', 'if (target.Pid == 0 || Own.Contains(target.Pid)) return true;', 'Foreground_cancel_before_dispatch')
     )
 }
 if ($Destination) {

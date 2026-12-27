@@ -59,11 +59,121 @@ public sealed partial class HandsService
     public static bool Openable(string path) => Directory.Exists(path) || Safe.Contains(Path.GetExtension(path).ToLowerInvariant());
     public async Task<Outcome> OpenFile(string path, CancellationToken c = default)
     {
-        var name = Path.GetFileName(path.TrimEnd('\\', '/')); var dir = Directory.Exists(path); if (!dir && !File.Exists(path)) return new(false, $"{name} isn't there any more.");
-        var was = Desk.All().ToDictionary(w => w.Handle, w => w.Title); if (!Openable(path)) { var i = new ProcessStartInfo("explorer.exe") { UseShellExecute = false }; i.ArgumentList.Add("/select," + path); Process.Start(i)?.Dispose(); return new(true, $"{name} could run code, so I'm showing it in its folder instead of opening it.", false); }
-        try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true })?.Dispose(); } catch (System.ComponentModel.Win32Exception) { return new(false, $"No program on this PC opens {Path.GetExtension(path)} files."); }
-        var stem = Path.GetFileNameWithoutExtension(name); for (int i = 0; i < 70; i++) { await Task.Delay(120, c); if (Desk.All().FirstOrDefault(w => !Desk.Own.Contains(w.Pid) && (!was.TryGetValue(w.Handle, out var t) || t != w.Title) && (w.Title.Contains(stem, StringComparison.OrdinalIgnoreCase) || !was.ContainsKey(w.Handle))) is { } n) return new(true, $"{name} is open.", true, new { n.Title, n.App }); if (i > 20 && Desk.Front() is { } f && f.Title.Contains(stem, StringComparison.OrdinalIgnoreCase)) return new(true, $"{name} is open.", true, new { f.Title, already = true }); }
-        return new(true, $"I opened {name}, but no window has shown it yet.", false);
+        c.ThrowIfCancellationRequested();
+        var dir = Directory.Exists(path);
+        if (!dir && !File.Exists(path)) return new(false, "El archivo ya no existe.");
+        path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var name = Path.GetFileName(path);
+        var select = !dir && !Openable(path);
+        var folder = dir ? path : select ? Path.GetDirectoryName(path) : null;
+        var book = folder == null && Path.GetExtension(path).ToLowerInvariant() is ".xlsx" or ".xls" or ".ods" or ".csv" or ".tsv";
+        var before = Desk.All();
+        if (book && FindWorkbook(path, before) is { } workbook)
+            return await PresentFile(workbook, path, c);
+        if (dir && FolderWindow(path, before) is { } explorer)
+            return await PresentFolder(explorer, path, c);
+        var was = before.ToDictionary(w => w.Handle, w => (w.Pid, w.Title));
+        var start = select ? new ProcessStartInfo("explorer.exe") { UseShellExecute = false, ArgumentList = { "/select,", path } }
+            : new ProcessStartInfo(path) { UseShellExecute = true };
+        c.ThrowIfCancellationRequested();
+        int? launched;
+        try
+        {
+            using var process = Process.Start(start);
+            launched = process?.Id;
+        }
+        catch (System.ComponentModel.Win32Exception) { return new(false, "Windows no pudo abrir el destino."); }
+        for (int i = 0; i < 70; i++)
+        {
+            await Task.Delay(120, c);
+            var windows = Desk.All();
+            if (folder != null)
+            {
+                if (i % 3 != 0 || FolderWindow(folder, windows) is not { } target) continue;
+                var result = await PresentFolder(target, folder, c);
+                return select && result.Verified ? new(true, "Mostré la carpeta del archivo sin ejecutarlo.", false) : result;
+            }
+            if (book && FindWorkbook(path, windows) is { } found)
+                return await PresentFile(found, path, c);
+            var candidates = windows.Where(w => !Desk.Own.Contains(w.Pid) && !WorkbookWindow(w.Handle) &&
+                !IsPrivateBrowserWindow(w.App, w.Title) && Win.Class(w.Handle) != "CabinetWClass" &&
+                (!was.TryGetValue(w.Handle, out var old) || old != (w.Pid, w.Title)) &&
+                DocumentTitle(w.Title, name)).ToArray();
+            var linked = candidates.Where(w => w.Pid == launched).ToArray();
+            if (linked.Length == 1) return await PresentFile(linked[0], path, c);
+            if (candidates.Length == 1) return await PresentFile(candidates[0], path, c);
+        }
+        return new(true, $"Pedí abrir {name}. No pude comprobar su ventana al frente.", false);
+    }
+
+    public static bool DocumentTitle(string title, string name)
+    {
+        if (string.IsNullOrWhiteSpace(name)) return false;
+        var stem = Path.GetFileNameWithoutExtension(name);
+        var caption = title.TrimStart(' ', '*', '\u200e', '\u200f');
+        return new[] { name, stem }.Any(part => part.Length != 0 &&
+            (caption.Equals(part, StringComparison.OrdinalIgnoreCase) ||
+            caption.StartsWith(part + " - ", StringComparison.OrdinalIgnoreCase) ||
+            caption.StartsWith(part + " – ", StringComparison.OrdinalIgnoreCase) ||
+            caption.EndsWith(" - " + part, StringComparison.OrdinalIgnoreCase)));
+    }
+
+    static async Task<Outcome> PresentFile(Win32Window w, string path, CancellationToken c)
+    {
+        var name = Path.GetFileName(path);
+        var excel = WorkbookWindow(w.Handle);
+        var verified = await Desk.Present(w, c) &&
+            (excel ? CurrentWorkbook(w.Handle, path) : DocumentTitle(Win.Title(w.Handle), name)) && Desk.InFront(w);
+        return new(true, verified ? $"{name} está al frente." : $"No pude confirmar {name} al frente.",
+            verified, new { w.App, w.Pid, excel });
+    }
+
+    static Win32Window? FolderWindow(string folder, List<Win32Window> windows)
+    {
+        var explorers = windows.Where(w => Win.Class(w.Handle) == "CabinetWClass" &&
+            w.App.Equals("explorer", StringComparison.OrdinalIgnoreCase)).ToArray();
+        if (explorers.Length == 0) return null;
+        object? shell = null, views = null;
+        try
+        {
+            shell = Activator.CreateInstance(System.Type.GetTypeFromProgID("Shell.Application", true)!)!;
+            views = ((dynamic)shell).Windows();
+            var matches = new List<nint>();
+            var handles = new List<nint>();
+            int count = ((dynamic)views).Count;
+            for (int i = 0; i < count; i++)
+            {
+                object? view = null;
+                try
+                {
+                    view = ((dynamic)views).Item(i);
+                    if (view == null) continue;
+                    nint h = (nint)(long)((dynamic)view).HWND;
+                    handles.Add(h);
+                    string loc = ((dynamic)view).LocationURL;
+                    if (Uri.TryCreate(loc, UriKind.Absolute, out var uri) && uri.IsFile &&
+                        string.Equals(Path.TrimEndingDirectorySeparator(uri.LocalPath), folder, StringComparison.OrdinalIgnoreCase))
+                        matches.Add(h);
+                }
+                catch (COMException) { }
+                finally { if (view != null && Marshal.IsComObject(view)) Marshal.ReleaseComObject(view); }
+            }
+            // ShellWindows can return multiple Explorer tabs with a shared handle.
+            return explorers.FirstOrDefault(w => matches.Contains(w.Handle) &&
+                (handles.Count(h => h == w.Handle) == 1 || w.Title.Equals(Path.GetFileName(folder), StringComparison.OrdinalIgnoreCase)));
+        }
+        catch (Exception ex) when (ex is COMException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException) { return null; }
+        finally
+        {
+            if (views != null && Marshal.IsComObject(views)) Marshal.ReleaseComObject(views);
+            if (shell != null && Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell);
+        }
+    }
+
+    static async Task<Outcome> PresentFolder(Win32Window w, string folder, CancellationToken c)
+    {
+        var ok = await Desk.Present(w, c) && FolderWindow(folder, Desk.All())?.Handle == w.Handle && Desk.InFront(w);
+        return new(true, ok ? "La carpeta está al frente." : "No pude confirmar la carpeta al frente.", ok, new { w.Pid });
     }
 
     /// <summary>Presses the best link on a results page. Used only when the owner asked to play something by name.</summary>
@@ -99,12 +209,20 @@ public static class Arrange
     [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(nint h, int a, out Box r, int n);
     [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int Size; public Box All, Work; public uint Flags; }
 
-    public static async Task<bool> Maximize(nint h, CancellationToken c = default) { Win.ShowWindow(h, 3); await Task.Delay(150, c); return IsZoomed(h); }
+    public static async Task<bool> Maximize(nint h, CancellationToken c = default)
+    {
+        var w = Desk.Of(h);
+        if (!await Desk.Present(w, c)) return false;
+        Win.ShowWindowAsync(h, 3);
+        await Task.Delay(150, c);
+        return IsZoomed(h) && Desk.InFront(w);
+    }
     /// <summary>Half of the screen the window is on. The invisible border Windows keeps around a window is allowed for, so the edges really meet.</summary>
     public static async Task<bool> Half(nint h, bool left, CancellationToken c = default)
     {
+        if (!await Desk.Present(Desk.Of(h), c)) return false;
         Win.ShowWindow(h, 9); await Task.Delay(120, c); var i = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() }; if (!GetMonitorInfo(MonitorFromWindow(h, 2), ref i)) return false; Win.GetWindowRect(h, out var o); var v = DwmGetWindowAttribute(h, 9, out var d, 16) == 0 ? d : o; int l = v.Left - o.Left, r = o.Right - v.Right, b = o.Bottom - v.Bottom, half = i.Work.W / 2;
-        SetWindowPos(h, 0, (left ? i.Work.Left : i.Work.Left + half) - l, i.Work.Top, half + l + r, i.Work.H + b, 0x14); await Task.Delay(150, c); Win.GetWindowRect(h, out var n); return Math.Abs(n.Left + l - (left ? i.Work.Left : i.Work.Left + half)) < 8;
+        SetWindowPos(h, 0, (left ? i.Work.Left : i.Work.Left + half) - l, i.Work.Top, half + l + r, i.Work.H + b, 0x14); await Task.Delay(150, c); Win.GetWindowRect(h, out var n); return Win.GetForegroundWindow() == h && Math.Abs(n.Left + l - (left ? i.Work.Left : i.Work.Left + half)) < 8;
     }
     /// <summary>Shows the desktop, or brings everything back.</summary>
     public static Task<bool> Desktop(bool show) { var t = new TaskCompletionSource<bool>(); var th = new Thread(() => { try { dynamic s = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application")!)!; if (show) s.MinimizeAll(); else s.UndoMinimizeALL(); t.SetResult(true); } catch (Exception e) { t.SetException(e); } }); th.SetApartmentState(ApartmentState.STA); th.Start(); return t.Task; }

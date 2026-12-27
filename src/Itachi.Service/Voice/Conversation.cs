@@ -30,7 +30,7 @@ public sealed class Conversation : IVoice, IDisposable
         k.Events.Subscribe("settings.changed", e => { if (e.Payload.Str("key") is "voice.wake") Arm(); return Task.CompletedTask; });
     }
 
-    public object Status() => new { state = State, provider = Provider, liveModel = _live?.Model, liveConnectMs = _live?.ConnectMs, fallback = _why.Length > 0 ? _why : null, microphone = _mic.Running ? _mic.Name : null, echoCancellation = _mic.Echo, muted = _muted, wakeWord = _wake, recogniser = Whisper.Installed ? _asr.Running ? "running" : "ready" : "not installed", offlineVoice = _local.Available ? "kokoro" : "windows", latency = Latency() };
+    public object Status() => new { state = State, provider = Provider, liveModel = _live?.Model, liveConnectMs = _live?.ConnectMs, fallback = _why.Length > 0 ? _why : null, microphone = _mic.Running ? _mic.Name : null, echoCancellation = _mic.Echo, muted = _muted, wakeWord = _wake, detector = _ears?.Detector, recogniser = Whisper.Installed ? _asr.Running ? "running" : "ready" : "not installed", offlineVoice = _local.Available ? "kokoro" : "windows", latency = Latency() };
     /// <summary>Medians and worst cases of what was really measured in this run.</summary>
     object Latency() { lock (_lat) return _lat.GroupBy(x => x.Stage).ToDictionary(g => g.Key, g => { var o = g.Select(x => x.Ms).Order().ToArray(); return new { n = o.Length, median = Math.Round(o[o.Length / 2]), p95 = Math.Round(o[Math.Min(o.Length - 1, (int)(o.Length * .95))]) }; }); }
     void Took(string stage, double ms) { lock (_lat) { _lat.Enqueue((stage, ms)); while (_lat.Count > 600) _lat.Dequeue(); } k.Events.Publish("voice.latency", new { stage, ms = Math.Round(ms), provider = Provider }); }
@@ -56,7 +56,7 @@ public sealed class Conversation : IVoice, IDisposable
     readonly Lock _micGate = new(); // the first opening takes over a second, and the timer must not open it a second time meanwhile
     /// <summary>True if this call changed anything.</summary>
     bool Mic_(bool on) { lock (_micGate) { if (on == _mic.Running) return false; if (on) { _ears ??= Make(); _ears.EnableWake(_wake); _ears.Reset(); _mic.Start(); } else { _mic.Stop(); } } k.Pipe.Broadcast("mic", new { open = _mic.Running }); return true; }
-    Ears Make() { var e = new Ears(k.Settings.Get("voice.denoise", "off") == "on", (float)k.Settings.Number("voice.pause", k.Settings.Get("lang") == "es" ? .75 : .55)); e.Started += Began; e.Paused += Guess; e.Resumed += () => { _early?.Cts.Cancel(); _early = null; }; e.Finished += Ended; e.Woken += Woke; return e; }
+    Ears Make() { var e = new Ears(k.Settings.Get("voice.denoise", "off") == "on", (float)k.Settings.Number("voice.pause", k.Settings.Get("lang") == "es" ? .75 : .55), k.Settings.Get("lang") == "es" ? k.Settings.Get("voice.keyword", "Jarvis") : null); e.Started += Began; e.Paused += Guess; e.Resumed += () => { _early?.Cts.Cancel(); _early = null; }; e.Finished += Ended; e.Woken += Woke; return e; }
 
     void Listening()
     {
@@ -72,7 +72,7 @@ public sealed class Conversation : IVoice, IDisposable
                 }
                 var rms = 0f; foreach (var x in f) rms += x * x; rms = MathF.Sqrt(rms / f.Length); Level(rms, false);
                 if (State == Talk.Speaking) _echo = Math.Max(_echo * .995f, _out.Level * .5f);
-                _past.Enqueue(f); while (_past.Count > 1.6 * Mic.Rate / Mic.Frame) _past.Dequeue();
+                _past.Enqueue(f); while (_past.Count > 3.5 * Mic.Rate / Mic.Frame) _past.Dequeue();
                 _ears?.EnableWake(_wake); _ears?.Hear(f);
                 if (_live is { Open: true } l && State is not (Talk.Off or Talk.Waiting)) { var held = Interlocked.Exchange(ref _held, null) ?? []; if (held.Count == 0 || held[^1] != f) held.Add(f); foreach (var x in held) _ = l.Hear(x).ContinueWith(t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); }
                 else if (_held is { } h && (h.Count == 0 || h[^1] != f)) { h.Add(f); if (h.Count > 15 * Mic.Rate / Mic.Frame) h.RemoveAt(0); }
@@ -102,6 +102,7 @@ public sealed class Conversation : IVoice, IDisposable
             Task.Run(Listen);
             return;
         }
+        k.Events.Publish("voice.wake", new { detector = _ears?.Detector, state = State.ToString() });
         Log.Info("heard the name"); _held = [.. _past]; _wokenNow = _named = true; _wokeAt = DateTime.UtcNow; if (State == Talk.Speaking) Hush(); Task.Run(Listen);
     }
     void Began()
@@ -355,6 +356,26 @@ public sealed class Conversation : IVoice, IDisposable
 
     // ------------------------------------------------------------ Gemini Live
 
+    // Resume a verified prefix only at a word boundary. The held audio stays private until
+    // the concatenated transcript matches the full evidence. A mismatch discards every frame.
+    internal static string? RemainingReading(string expected, string spoken)
+    {
+        var source = expected.Normalize();
+        var part = new string(spoken.Normalize().Where(char.IsLetterOrDigit).ToArray());
+        if (part.Length == 0) return null;
+        int index = 0;
+        for (int i = 0; i < source.Length; i++)
+        {
+            if (!char.IsLetterOrDigit(source[i])) continue;
+            if (char.ToUpperInvariant(source[i]) != char.ToUpperInvariant(part[index++])) return null;
+            if (index < part.Length) continue;
+            if (i + 1 >= source.Length || char.IsLetterOrDigit(source[i + 1])) return null;
+            var rest = source[(i + 1)..].TrimStart(' ', ',', '.', ';', ':', '!', '?');
+            return rest.Any(char.IsLetterOrDigit) ? rest : null;
+        }
+        return null;
+    }
+
     async Task Live()
     {
         var liveCandidates = new[]
@@ -374,9 +395,39 @@ public sealed class Conversation : IVoice, IDisposable
             var turns = new LiveTurns();
             var evidenceAudio = new List<float[]>();
             var retryReading = false;
+            string? prefix = null;
             string? pendingId = null;
             bool Answering() => pendingId != null && Assistant.PendingAnswer(WithoutCall(_heard)) != null;
             var byName = tools.ToDictionary(t => t.Name);
+            var sessionRun = _run;
+            var recovery = new OwnerRecovery(k, sessionRun, byName);
+            Guid dispatched = default;
+            async Task CheckMissing(Guid turn, CancellationToken token)
+            {
+                try
+                {
+                    // A turnComplete can precede the native tool request. Give the request priority.
+                    await Task.Delay(350, token);
+                    if (turn == dispatched || sessionRun.InstructionId != turn || sessionRun.Literal != null ||
+                        !LiveTurns.CanReport(token, l == _live, l.Open, _open, _muted)) return;
+                    var operation = await sessionRun.Operation(k.Cortex, token);
+                    if (operation is not ("maintain" or "job_status" or "codex_connection" or "repeat" or "install" or "inventory" or "skill_repair" or "skill_search" or "workbook_blank") ||
+                        turn == dispatched || sessionRun.InstructionId != turn || sessionRun.Literal != null ||
+                        !LiveTurns.CanReport(token, l == _live, l.Open, _open, _muted)) return;
+                    dispatched = turn;
+                    k.Core("open", Tools.Doing(operation switch { "maintain" or "job_status" or "codex_connection" => "codex_job", "workbook_blank" => "skill_workbook", _ => "skill_library" }, liveLang));
+                    string? result;
+                    try { result = await recovery.Resolve(null, default, token); }
+                    finally { k.Core("close"); }
+                    if (result == null || sessionRun.InstructionId != turn ||
+                        !LiveTurns.CanReport(token, l == _live, l.Open, _open, _muted)) return;
+                    k.Events.Publish("voice.recovered", new { operation });
+                    await l.Tell(sessionRun.Literal is { } literal ? LiteralRequest(SkillLibrary.ForSpeech(literal))
+                        : "Final tool evidence. Report it once. No further tools. Never claim more than the result. " + Json.Write(new { result }));
+                }
+                catch (OperationCanceledException) { }
+                catch (Exception error) { Log.Error("voice recovery", error); }
+            }
             l.Run = async (n, a, c) =>
             {
                 if (_muted || l != _live) return "Session closed.";
@@ -408,13 +459,14 @@ public sealed class Conversation : IVoice, IDisposable
                 _calling = true;
                 if (_eye) return "Jarvis has already done this itself. Say nothing.";
                 if (!byName.TryGetValue(n, out var t)) return "There is no such tool.";
+                dispatched = sessionRun.InstructionId;
                 var guardCheck = _run.Guard.Check(n, a);
                 if (guardCheck.Blocked) return guardCheck.BlockMessage!;
                 k.Core("open", Tools.Doing(n, liveLang));
                 using var action = CancellationTokenSource.CreateLinkedTokenSource(c, ownerTurn);
                 try
                 {
-                    var res = await t.Run(a, action.Token);
+                    var res = await recovery.Resolve(n, a, action.Token) ?? await t.Run(a, action.Token);
                     if (_run.TakePendingVisual() is { Jpeg.Length: > 0 } pic && !_muted && l == _live)
                         await l.See(pic.Jpeg, action.Token);
                     return guardCheck.Warning != null ? res + "\n" + guardCheck.Warning : res;
@@ -422,6 +474,18 @@ public sealed class Conversation : IVoice, IDisposable
                 finally { k.Core("close"); }
             };
             l.Audio += s => { if (_muted || l != _live) return; Settle(); if (_eye || _muted || Answering() || ExitBinding(_heard, k.Settings.Get("voice.exitCommand", ""))) return; if (_run.Literal != null) { evidenceAudio.Add(s); return; } if (_replying == false) { _replying = true; if (_heardAt != default) Took("first-sound", (DateTime.UtcNow - _heardAt).TotalMilliseconds); Set(Talk.Speaking); Reached(_out.Queued); } _out.Play(s); };
+            bool QuitIfRequested()
+            {
+                var owner = _heard;
+                if (!ExitBinding(owner, k.Settings.Get("voice.exitCommand", ""))) return false;
+                _muted = true;
+                turns.Advance();
+                sessionRun.InvalidateInstruction();
+                _out.Cut();
+                try { turns.Record(k.Db, k.Clock.Now, owner, ""); }
+                finally { k.QuitApplication?.Invoke(); }
+                return true;
+            }
             void EndPartial()
             {
                 string owner;
@@ -429,6 +493,7 @@ public sealed class Conversation : IVoice, IDisposable
                 var withheld = _run.Literal != null || _eye || _muted;
                 _run.InvalidateInstruction();
                 evidenceAudio.Clear();
+                prefix = null;
                 retryReading = false;
                 pendingId = null;
                 _calling = _replying = _eye = false;
@@ -438,16 +503,17 @@ public sealed class Conversation : IVoice, IDisposable
             l.Interrupted += () =>
             {
                 if (_muted || l != _live) return;
+                if (QuitIfRequested()) return;
                 Hush();
                 EndPartial();
                 Set(Talk.Listening);
             };
-            l.Heard += t => { if (_muted || l != _live) return; int n; lock (_settleGate) { if (_heard.Length == 0) { evidenceAudio.Clear(); retryReading = false; if (_tour != null && !_calling && t.Trim().Length > 1) Pause(); turns.Advance(); pendingId = k.Assistant.CurrentApproval()?.Id; _run.Foreign = false; _run.Presses = 0; _acts = _run.Verified + _run.Failed + _run.Unconfirmed; ask = null; _checked = false; } _heardAt = DateTime.UtcNow; _heard += t; _run.Words = _heard; _run.Seen(t); n = ++_piece; } _ = Task.Delay(450).ContinueWith(_ => Settle(n)); k.Pipe.Broadcast("caption", new { who = "owner", text = _heard, more = false }); };
+            l.Heard += t => { if (_muted || l != _live) return; int n; lock (_settleGate) { if (_heard.Length == 0) { evidenceAudio.Clear(); prefix = null; retryReading = false; if (_tour != null && !_calling && t.Trim().Length > 1) Pause(); turns.Advance(); pendingId = k.Assistant.CurrentApproval()?.Id; _run.Foreign = false; _run.Presses = 0; _acts = _run.Verified + _run.Failed + _run.Unconfirmed; ask = null; _checked = false; } _heardAt = DateTime.UtcNow; _heard += t; _run.Words = _heard; _run.Seen(t); n = ++_piece; } _ = Task.Delay(450).ContinueWith(_ => Settle(n)); k.Pipe.Broadcast("caption", new { who = "owner", text = _heard, more = false }); };
             l.Said += t =>
             {
                 if (_muted || l != _live) return;
                 Settle();
-                if (_eye || _muted || Answering()) return;
+                if (_eye || _muted || Answering() || ExitBinding(_heard, k.Settings.Get("voice.exitCommand", ""))) return;
                 var text = turns.Append(t);
                 if (_run.Literal == null) k.Pipe.Broadcast("caption", new { who = "itachi", text, more = false });
             };
@@ -455,24 +521,22 @@ public sealed class Conversation : IVoice, IDisposable
             {
                 if (_muted || l != _live) return;
                 if (IsMute(_heard)) { Mute(); return; }
-                if (ExitBinding(_heard, k.Settings.Get("voice.exitCommand", "")))
-                {
-                    var owner = _heard;
-                    turns.Advance();
-                    _run.InvalidateInstruction();
-                    _out.Cut();
-                    turns.Record(k.Db, k.Clock.Now, owner, "");
-                    _muted = true;
-                    k.QuitApplication?.Invoke();
-                    return;
-                }
+                if (QuitIfRequested()) return;
                 string? retry = null, nextReport = null;
                 var said = turns.Take();
                 if (_run.Literal is { } expected && (evidenceAudio.Count > 0 || said.Length > 0 && _run.InventoryLiteral == null))
                 {
                     // Never play a changed status, an invented requirement or a misread message.
                     var inventory = ReferenceEquals(_run.InventoryLiteral, expected);
-                    if (evidenceAudio.Count > 0 && (inventory ? MatchesInventory(expected, said) : MatchesReading(expected, said)))
+                    var partial = inventory && said.Any(char.IsLetterOrDigit) && evidenceAudio.Count > 0
+                        ? RemainingReading(expected, prefix + said) : null;
+                    if (partial != null)
+                    {
+                        prefix += said + " ";
+                        k.Events.Publish("skills.reading.continued", new { remaining = partial.Length });
+                        retry = SkillLibrary.ForSpeech(partial);
+                    }
+                    else if (evidenceAudio.Count > 0 && (inventory ? MatchesInventory(expected, prefix + said) : MatchesReading(expected, said)))
                     {
                         Set(Talk.Speaking);
                         foreach (var samples in evidenceAudio) _out.Play(samples);
@@ -489,12 +553,13 @@ public sealed class Conversation : IVoice, IDisposable
                         if (!inventory) k.Show(new("research", [new Headline("Lectura en pantalla"), new Notice(expected)], "La voz no coincidió con el texto", 45));
                         else k.Events.Publish("skills.reading.withheld", new { reason = "transcript_mismatch" });
                     }
-                    evidenceAudio.Clear();
+                    if (partial == null) { evidenceAudio.Clear(); prefix = null; }
                     said = retry == null ? expected : "";
                     k.Pipe.Broadcast("caption", new { who = "itachi", text = expected, more = false });
                 }
                 var answering = Answering();
                 var handled = answering;
+                var hadCall = _calling;
                 if (handled)
                 {
                     _out.Cut();
@@ -514,6 +579,9 @@ public sealed class Conversation : IVoice, IDisposable
                 if (!handled) Spoken(turns, heard, eye && said.Length == 0 ? Router.PanelSwitch(Router.Strip(heard)) != null ? "(Panel)" : "(Sharingan)" : said);
                 if (retry != null) { _ = l.Tell(LiteralRequest(retry)); return; }
                 if (nextReport != null) { _ = l.Tell(LiteralRequest(SkillLibrary.ForSpeech(nextReport))); return; }
+                if (!handled && !eye && !hadCall && ask == null && sessionRun.Literal == null && heard.Length > 0 &&
+                    WithoutCall(heard).Length > 0 && _open && !_muted && sessionRun.Verified + sessionRun.Failed + sessionRun.Unconfirmed == _acts)
+                    _ = CheckMissing(sessionRun.InstructionId, turns.Token);
                 // Saying it was done is not doing it. Once per request, the model is told that nothing ran.
                 if (!handled && !eye && !_checked && heard.Length > 0 && ask == null && _run.Verified + _run.Failed + _run.Unconfirmed == _acts && Assistant.Claims(said) && !Regex.IsMatch(heard, @"^\s*[¿¡]*(did|have|has|had|what|when|which|why|kya|क्या|ya\b|abriste|cerraste|hiciste|qué|que\b|cuál|cual|cómo|como|dónde|donde|por qué|quién)\b", RegexOptions.IgnoreCase)) { _checked = true; Log.Info("voice claimed without acting; told so"); _ = l.Tell("[Check by Jarvis's own system, not from the owner] You said you did something, but no tool ran, so nothing happened. Call the right tool (e.g. page_open, app_open, window, press) for the owner's last request now, and reply in their language. If none fits, tell them plainly that it has not been done."); }
                 if (_tour != null) { Onward(); return; }
@@ -522,6 +590,7 @@ public sealed class Conversation : IVoice, IDisposable
             l.Closed += e =>
             {
                 if (_muted || l != _live) { turns.Advance(); return; }
+                if (QuitIfRequested()) return;
                 EndPartial();
                 _why = e.Message;
                 Log.Info("live voice ended: " + e.Message);
@@ -608,9 +677,18 @@ public sealed class Conversation : IVoice, IDisposable
             You are the voice of Jarvis, the personal assistant of one person{k.Assistant.About}. When introducing yourself in Spanish, say exactly “Soy Jarvis, tu asistente personal.” You are calm, exact and quietly witty, never servile. {langRule}
             Speak in short, natural sentences. Slow down for names, numbers and dates. When asked for a list,
             enumerate every requested item aloud, in order. Include requested examples and limitations.
+            Acknowledge a multi-step task briefly before calling the tool. Give the actual result as soon as
+            the tool returns. Never announce ongoing work without an active operation. If you did not submit a
+            repair, do not promise behavior changes. Distinguish submitted, pending and completed jobs.
             Avoid markup and web addresses unless specifically requested.
             It is {now.LocalDateTime:dddd d MMMM yyyy, h:mm tt}. Next on their plan: {(next.Any() ? string.Join("; ", next) : "nothing recorded")}.
             {InlineSearch.Policy}
+            Use skill_library search with source web or github for public skill discovery. Present the actual
+            options, origin and prerequisites, and wait for an installation order. Use skill_library install
+            on the later order. For repairing skills use skill_library repair, never MCP server repair.
+            For questions about your Codex connection use codex_job connection, not task history.
+            For a task calling for an installed skill, use skill_library action use and then its native tools.
+            State exactly what was tested. Never equate a saved guide or discovered tool with a successful task.
             Operate purely through your native tools: system_info for time, active models, runtime state and reminders; windows_and_tabs and tab_focus to inspect and switch to existing open windows or browser tabs without opening duplicates; app_open and page_open to launch programs or websites; screen_look (pass visual=true for emulators like BlueStacks/Ruhavik, maps, canvas apps, icons without labels, or visual verification), press, mouse_action (visual x/y clicks, right_click, double_click, hover, drag), scroll, type_text and message_send to inspect and act inside any open app or messaging chat; work_board to break multi-step jobs into sub-tasks and record verified screen facts before scrolling or switching apps; mcp_manager (and dynamic mcp__<server>__<tool> tools) to inspect, diagnose, auto-repair, configure and invoke external MCP servers in mcp.json; draft_email to compose, revise, inspect or upload unsent email drafts; codex_job to discover local Git repositories dynamically and delegate engineering work to Codex; studio_limits to read daily API quotas; plan_read, task_add, task_set, remind, reminder_manage and session_action for tasks, timers, undo, screenshots, shortcuts and modes.
             Mute, ponte en mute and deja de escucharme pause Jarvis locally; never call volume or silence Windows for those requests.
             Panel visibility ("actívate", "muéstrate", "ocúltate", "desactívate") and Sharingan/modo Dios are handled automatically by Jarvis's local reflex layer; call no tools for them.

@@ -26,26 +26,38 @@ public sealed partial class HandsService
     // Some installers create the same shortcut twice. Different profiles, arguments or working directories matter.
     static string Signature(ApplicationTarget app)
     {
-        if (app.Fingerprint == null) return app.Identity;
+        if (app.Fingerprint == null || ReadShortcut(app.Id) is not { } item) return app.Identity;
+        return Ids.Hash(Json.Write(new { app.Name, path = item.Path, args = item.Arguments, folder = item.Folder }));
+    }
+
+    static (string Path, string Arguments, string Folder)? ReadShortcut(string file)
+    {
         object? shell = null, link = null;
         try
         {
-            if (System.Type.GetTypeFromProgID("WScript.Shell") is not { } type) return app.Identity;
+            if (System.Type.GetTypeFromProgID("WScript.Shell") is not { } type) return null;
             shell = Activator.CreateInstance(type);
-            link = ((dynamic)shell!).CreateShortcut(app.Id);
+            link = ((dynamic)shell!).CreateShortcut(file);
             dynamic shortcut = link;
             string path = shortcut.TargetPath;
-            return Path.IsPathFullyQualified(path)
-                ? Ids.Hash(Json.Write(new { app.Name, path, args = (string)shortcut.Arguments, folder = (string)shortcut.WorkingDirectory }))
-                : app.Identity;
+            return Path.IsPathFullyQualified(path) ? (path, (string)shortcut.Arguments, (string)shortcut.WorkingDirectory) : null;
         }
         catch (Exception e) when (e is COMException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException or ArgumentException)
-        { return app.Identity; }
+        { return null; }
         finally
         {
             if (link != null && Marshal.IsComObject(link)) Marshal.ReleaseComObject(link);
             if (shell != null && Marshal.IsComObject(shell)) Marshal.ReleaseComObject(shell);
         }
+    }
+
+    // Only a direct, argument-free executable identifies a reusable app window.
+    // Launchers with arguments can select different profiles, documents or emulator packages.
+    internal static string? ReusableExecutable(string shortcut)
+    {
+        if (ReadShortcut(shortcut) is not { } item || !string.IsNullOrWhiteSpace(item.Arguments) ||
+            !item.Path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) || !File.Exists(item.Path)) return null;
+        return Path.GetFullPath(item.Path);
     }
 
     static string? Fingerprint(string path)
@@ -135,9 +147,10 @@ public sealed partial class HandsService
         if (!current.Any(target.SameAs))
             return new(false, $"El acceso de {target.Name} cambió o ya no está disponible.");
         double Score(string name) => Match.Score(target.Name, name);
-        if (Desk.Find(target.Name) is { } up && Score(Desk.Name(up)) >= .9)
+        if (Desk.Find(target.Name) is { } up && !IsPrivateBrowserWindow(up.App, up.Title) &&
+            (Score(Desk.Name(up)) >= .9 || Score(up.App) >= .9))
         {
-            var focused = await Desk.Focus(up.Handle, c);
+            var focused = await Desk.Present(up, c);
             return new(focused, focused ? $"{target.Name} está al frente." : $"{target.Name} sigue en segundo plano.", focused);
         }
         return await LaunchInstalled((target.Name, target.Id), Score, c);

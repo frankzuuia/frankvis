@@ -79,8 +79,8 @@ internal sealed class EmulatorLaunch(StreamReader reader, string instance, strin
                 if (displayed is { } id && Desk.All().FirstOrDefault(w => w.Pid == id &&
                     player.Equals(w.Path, StringComparison.OrdinalIgnoreCase)) is { } window)
                 {
-                    var front = Desk.Front()?.Handle == window.Handle;
-                    return new(true, front ? $"{name} está al frente." : $"{name} está abierto en segundo plano.", true,
+                    var front = await Desk.Present(window, c);
+                    return new(true, front ? $"{name} está al frente." : $"{name} está abierto en segundo plano.", front,
                         new { window.Pid, front, ms = watch.ElapsedMilliseconds });
                 }
                 await Task.Delay(250, c);

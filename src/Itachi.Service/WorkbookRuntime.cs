@@ -48,7 +48,7 @@ internal static class WorkbookRuntime
 
     static async Task<Dictionary<string, string>> Build(string path, string sheet, Cell[] cells, CancellationToken c)
     {
-        if (cells.Length == 0 || cells.Any(x => x == null || !Valid(x)) ||
+        if (cells.Any(x => x == null || !Valid(x)) ||
             cells.Select(x => x.Address).Distinct(StringComparer.OrdinalIgnoreCase).Count() != cells.Length ||
             string.IsNullOrWhiteSpace(sheet) || sheet.Length > 31 || sheet.IndexOfAny(['[', ']', ':', '/', '\\', '?', '*']) >= 0)
             throw new ArgumentException("Revisa el nombre, las referencias y las fórmulas de las celdas.");
@@ -60,6 +60,8 @@ internal static class WorkbookRuntime
         var content = XDocument.Load(stream);
         var ns = content.Root!.Name.Namespace;
         var written = content.Descendants(ns + "c").ToDictionary(x => (string)x.Attribute("r")!, StringComparer.OrdinalIgnoreCase);
+        if (cells.Length == 0 && written.Values.Any(x => x.Elements().Any()))
+            throw new InvalidDataException("La hoja creada contiene datos no solicitados.");
         var values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var cell in cells)
         {

@@ -7,6 +7,7 @@ Licences were read from the packages, the model pages or the repositories on 18 
 | Component | Version | Licence | Used for |
 |---|---|---|---|
 | .NET runtime and libraries | 10 | MIT | everything |
+| [Vosk](https://www.nuget.org/packages/Vosk/0.3.38) and [vosk-model-small-es](https://alphacephei.com/vosk/models) | 0.3.38 and 0.42 | Apache-2.0 | Offline Spanish wake word detection |
 | Microsoft.Data.Sqlite, System.Security.Cryptography.ProtectedData | 10.0.16 | MIT | storage, encryption |
 | SQLitePCLRaw (contains SQLite) | 2.1.14 | Apache-2.0 (SQLite: public domain) | storage |
 | Vortice.Windows, Vortice.Mathematics | 3.9.0, 2.1.0 | MIT | drawing and sound output |

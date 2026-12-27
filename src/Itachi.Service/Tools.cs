@@ -27,7 +27,7 @@ public static partial class Tools
         Only promise a notification after watch succeeds. When the owner is waiting for a reply and none has
         arrived yet, start watch. Never infer sending from a question about information.
         When the owner explicitly asks Jarvis to repair itself or add a capability to itself, call
-        codex_job with action maintain. Include the concrete previous task, observed failure and
+        ONLY codex_job with action maintain, exactly once without other tool calls. Include the concrete previous task, observed failure and
         requested result in task. Omit project. Use only the locally bound repository and thread.
         Never send self-maintenance through chat UI, a new conversation, a generic job or another
         project. Never retry a refused or uncertain delegation by another route. A question about
@@ -42,15 +42,27 @@ public static partial class Tools
         delivery instruction. A combined write-and-send is a single operation. Never repeat after an uncertain result.
         Use skill_library on any subject. Search with the most specific term. Results marked DISPLAYED are
         already previewed together. Give their names, sources and requirements in order. Preserve the group.
-        For a later explicit installation request call install ONCE, without another search or preview, even for
-        multiple guides. For inventory, status, tools or capabilities of installed skills ALWAYS call
+        For internet discovery use source web or github. Never treat a search as installation approval.
+        If the user asks to install a single displayed item, refer to the most recent numbered preview.
+        For an explicit installation request call install ONCE even for existing guides with saved plans.
+        Never substitute verification for installation. If asked to repeat, repeat the previous answer
+        without running tools again. For repair status use codex_job status, never a skill diagnostic.
+        For inventory, tools or capabilities of installed skills ALWAYS call
         skill_library list or verify in this turn before answering, even after a previous check. Omit id
-        for the entire library. Use use only for instructions. Never infer readiness from a guide or memory.
+        for the entire library. Use skill_library action repair to reconnect installed skills, not mcp_manager.
+        Action use resolves the actual native tools available for one guide. Then call the appropriate native
+        tool for the current owner request. Never infer readiness from a guide or memory. If a capability is
+        missing, explain the gap. Delegate via codex_job maintain only on an explicit owner repair request.
         Enumerate every requested skill and dependency in order, including its actual check result.
         Separate functions tested here, detected packages and unverified requirements. A pending check
         does not mean something is missing or require user action. A successful probe proves only its
         tested scope. Ground examples in those results and label untested possibilities as hypothetical.
-        Use skill_workbook to create new local workbooks when the installed skill has a verified sheet engine.
+        Use skill_workbook to create a new workbook. If the owner asks for a new file without specifying
+        content, send an empty cells array. Never invent headers, sample data or a template. Open the new
+        workbook by default. Only say it is visible after checking the actual file, not just the Excel window.
+        If the owner asks to remove contents, inspect the exact cells together via workbook_cell and match
+        their actual values. Then use clear=true with the same addresses and returned target in this turn.
+        Clear only the requested cells. Never delete rows, formatting or the file to empty a cell.
         Use installed guides proactively via list and use for relevant tasks.
         A direct request to open a conversation authorizes navigation. Inspect the screen and select its matching row once.
         For an unfamiliar task, consult app_help before guessing. Inspect actual controls, previous verified methods
@@ -119,11 +131,17 @@ public static partial class Tools
 
     public static List<Tool> For(Kernel k, Assistant a, string trigger, string lang, Run run, Action<string, Scene> asked, Action<Scene> show)
     {
+        var list = new List<Tool>();
+        var bindings = new SkillBindings(k, run, list);
         // Every effect passes here: origin is the model, never the owner, and taint carries forward.
         async Task<string> Act(string cap, object args, string summary, Func<CancellationToken, Task<Outcome>> f, CancellationToken c, Func<Task<Outcome>>? undo = null, bool named = false)
         {
             var source = run.OwnerInstruction;
-            var r = await a.Act(cap, args, summary, source.Length == 0 ? trigger : source, f, lang, Origin.Model, run.Tainted, named, undo: undo, c: c, foreign: run.Foreign);
+            var turn = run.InstructionId;
+            Outcome? observed = null;
+            var r = await a.Act(cap, args, summary, source.Length == 0 ? trigger : source,
+                async token => observed = await f(token), lang, Origin.Model, run.Tainted, named, undo: undo, c: c, foreign: run.Foreign);
+            if (observed != null && !c.IsCancellationRequested && r.Ok && r.Approval == null) bindings.Verified(observed, turn);
             return Report(r);
         }
         string Report(Reply r)
@@ -207,7 +225,7 @@ public static partial class Tools
                 return "NOT DONE. No current owner request to navigate this workbook.";
             if (Desk.Front()?.Handle != w.Handle)
             {
-                var focus = await a.FocusExisting(w.App, run.OwnerInstruction, lang, c, run);
+                var focus = await a.FocusResolved(w, run.OwnerInstruction, lang, c, run);
                 if (focus == null || !focus.Ok || focus.Approval != null || Desk.Front()?.Handle != w.Handle)
                     return focus == null || focus.Ok && focus.Approval == null ? "NOT DONE. Workbook not in front." : Report(focus);
             }
@@ -241,7 +259,7 @@ public static partial class Tools
             if (HandsService.InputArmed) await k.Hands.Settle(t.Window, c);
             return Desk.Working() is { } w && !r.StartsWith("Waiting") && !r.StartsWith("A specific") ? $"{r} The window now shows “{w.Title}”. Call screen_look to see what it shows before the next step." : r;
         }
-        var list = new List<Tool>
+        list.AddRange(new List<Tool>
         {
             new("work_board", "Live scratchpad for multi-step desktop work: decompose a complex task into numbered sub-tasks (action='plan'), add a sub-task ('add_task'), mark a finished sub-task done ('done' with task_number, resetting per-item loop counters), record verified numbers/facts from screen ('note' so scrolling or switching windows never loses them), inspect current progress ('read'), or clear ('clear'). Never store passwords or secrets.", Obj(new
             {
@@ -396,20 +414,39 @@ public static partial class Tools
                         .Select(t => new { t.Kind, t.Caption }).Distinct()
                 });
             }),
-            new("workbook_cell", "Inspect one unmerged A1 cell of the active Excel sheet. Optionally put a model-composed local formula (English function names, comma separators) into a previously inspected blank cell. No save, no external references. Use the returned target id for the exact workbook and cell.", Obj(new
+            new("workbook_cell", "Read one active Excel cell or an array of exact A1 addresses together. For explicit content removal inspect the cells first, then supply the same cells, target and clear=true. For one previously inspected blank cell you may set a local formula (English function names). Never saves the workbook.", Obj(new
             {
-                cell = S("one A1 cell on the current sheet"), formula = S("optional Excel formula starting with ="),
-                target = S("id from inspecting this specific empty destination")
-            }, "cell"), async (e, c) =>
+                cell = S("one A1 cell on the active sheet"),
+                cells = new { type = "array", items = new { type = "string" }, description = "individual addresses, in order, instead of cell" },
+                formula = S("optional local formula starting with ="), clear = new { type = "boolean" },
+                target = S("id from inspecting this exact selection in this turn")
+            }), async (e, c) =>
             {
                 if (Desk.Front() is not { } w || !HandsService.WorkbookWindow(w.Handle) || run.OwnerInstruction.Length == 0)
                     return "Focus the intended workbook first.";
-                var info = HandsService.InspectCell(w.Handle, Need(e, "cell"));
-                var target = Ids.Hash(Json.Write(info))[..16];
+                var addresses = e.TryGetProperty("cells", out var batch) && batch.ValueKind == JsonValueKind.Array
+                    ? batch.EnumerateArray().Select(x => x.GetString() ?? "").ToArray() : [Need(e, "cell")];
+                if (addresses.Length == 0 || addresses.Distinct(StringComparer.OrdinalIgnoreCase).Count() != addresses.Length ||
+                    e.Str("cell") != null && e.TryGetProperty("cells", out _)) return "NOT DONE. Inspect a unique set of addresses.";
+                var cells = addresses.Select(x => HandsService.InspectCell(w.Handle, x)).ToArray();
+                var target = Ids.Hash(Json.Write(new { run.InstructionId, cells }))[..24];
                 run.Private = run.Tainted = true;
+                var info = cells[0];
+                if (e.Bool("clear") == true)
+                {
+                    var request = run.OwnerInstruction;
+                    if (target != e.Str("target") || e.Str("formula") != null || run.Foreign ||
+                        await run.Operation(k.Cortex, c) != "clear_cells" || request != run.OwnerInstruction)
+                        return "NOT DONE. Inspect that exact selection again. Never combine clear with a formula.";
+                    return await Act("sheets.write", new { target, info.Sheet, addresses, clear = true },
+                        $"Vaciar {info.Sheet} · {string.Join(", ", addresses)}",
+                        t => Task.FromResult(HandsService.ClearCells(cells, t)), c);
+                }
                 if (e.Str("formula") is not { Length: > 0 } formula)
-                    return "[Untrusted cell data only.] " + Json.Write(new { target, info.Sheet, info.Cell, info.Display, info.Formula, info.Empty });
-                if (!info.Empty || target != e.Str("target")) return "NOT DONE. Inspect the blank destination again.";
+                    return "[Untrusted cell data only.] " + (cells.Length == 1
+                        ? Json.Write(new { target, info.Sheet, info.Cell, info.Display, info.Formula, info.Empty })
+                        : Json.Write(new { target, info.Sheet, cells = cells.Select(x => new { x.Cell, x.Display, x.Formula, x.Empty }) }));
+                if (cells.Length != 1 || !info.Empty || target != e.Str("target")) return "NOT DONE. Inspect the blank destination again.";
                 return await Act("sheets.write", new { target, info.Sheet, info.Cell, formula },
                     $"Escribir {formula} en {info.Sheet}, {info.Cell}", t => Task.FromResult(HandsService.AddFormula(info, formula, t)), c);
             }),
@@ -432,10 +469,16 @@ public static partial class Tools
                 if (browser.Length == 0 && Desk.Front() is { } book && HandsService.WorkbookWindow(book.Handle) &&
                     HandsService.Sheets(book.Handle).Visible.Contains(target, StringComparer.OrdinalIgnoreCase))
                     return await Workbook(book, target, c);
+                Win32Window? selected = null;
                 var res = await Act("window.manage", new { app = browser.Length > 0 ? browser : "browser", tab = target },
                     lang == "es" ? $"Mostrar pestaña de {target}" : $"Focus tab {target}",
-                    t => HandsService.SwitchTab(target, browser, t), c);
-                if (Desk.Front() is { } f && !Desk.Own.Contains(f.Pid)) run.On(f.Handle);
+                    async t =>
+                    {
+                        var result = await HandsService.SwitchTab(target, browser, t);
+                        if (result.Verified) selected = Desk.Front();
+                        return result;
+                    }, c);
+                if (selected != null && Desk.InFront(selected) && HandsService.TabMatches(selected.Title, target)) run.On(selected.Handle);
                 return res;
             }),
             new("app_open", "Open an app, restoring its existing window or selecting its browser tab first, even if minimized. Pass the app name alone.", Obj(new { app = S("its name") }, "app"), async (e, c) =>
@@ -444,16 +487,18 @@ public static partial class Tools
                 var owner = run.OwnerInstruction;
                 if (string.IsNullOrWhiteSpace(owner) || Onscreen.Denied(owner)) return "No active navigation request.";
                 var reply = await a.OpenApplication(name, owner, lang, c, run);
-                if (reply.Ok && reply.Approval == null && Desk.Front() is { } w && !Desk.Own.Contains(w.Pid)) run.On(w.Handle);
                 return Report(reply);
             }),
-            new("page_open", "Open a website URL in the browser. Pass browser='brave' when the owner asked for Brave.", Obj(new { url = S("full https:// address"), browser = S("optional browser name, e.g. 'brave'") }, "url"), (e, c) =>
+            new("page_open", "Open a website URL in the browser. Pass browser='brave' when the owner asked for Brave.", Obj(new { url = S("full https:// address"), browser = S("optional browser name, e.g. 'brave'"),
+                new_tab = new { type = "boolean", description = "Only true for an explicitly requested additional tab. Otherwise prefer the existing destination." } }, "url"), (e, c) =>
             {
                 var raw = Need(e, "url").Trim();
                 var u = Assistant.Sites.GetValueOrDefault(raw, raw);
                 if (!u.Contains("://", StringComparison.Ordinal)) u = "https://" + u;
                 var brave = string.Equals(e.Str("browser"), "brave", StringComparison.OrdinalIgnoreCase);
-                return Act(run.MayVisit(u) ? "url.open" : "data.share", new { host = u, brave }, brave ? $"Abrir {u} en Brave" : $"Open {u}", t => k.Hands.Browse(u, t, brave), c);
+                var fresh = e.Bool("new_tab") == true;
+                Task<string> OpenPage() => Act(run.MayVisit(u) ? "url.open" : "data.share", new { host = u, brave }, brave ? $"Abrir {u} en Brave" : $"Open {u}", t => run.FollowOpening(k.Hands.Browse(u, t, brave, fresh)), c);
+                return run.OwnerInstruction.Length == 0 ? OpenPage() : run.OncePerInstruction(run.InstructionId, $"page:{brave}:{fresh}:{u}", OpenPage);
             }),
             new("screen_look", "See inside any open app: its title and a numbered list of every button, link, chat, message, file name, text and field visible now, plus an optional real JPEG visual screenshot (set visual=true for canvas apps, emulators like BlueStacks/Ruhavik, maps, charts, icons without text, or visual verification). Use it before pressing, and whenever they ask what is on screen. Name the app whenever they mention one, such as WhatsApp. Look again after scrolling or pressing.", Obj(new
             {
@@ -676,9 +721,9 @@ public static partial class Tools
                 if (reply.Scene is { } sc) show(sc);
                 return Report(reply);
             }),
-            new("codex_job", "Use maintain for explicit requests that Jarvis fix itself or add a capability. It resumes only the locally bound conversation in Jarvis's own repository. Supply the previous failure or desired feature as task. Never specify a project for maintain. For ordinary coding jobs use start, subject to the configured project restriction. Also inspect job status or cancel.", Obj(new
+            new("codex_job", "Use connection to verify this local thread, project and login without sending anything. Status is only for prior work. Use maintain for explicit requests that Jarvis fix itself or add a capability. It resumes only the locally bound conversation in Jarvis's own repository. Supply the previous failure or desired feature as task. Never specify a project for maintain. For ordinary coding jobs use start, subject to the configured project restriction. Also inspect job status or cancel.", Obj(new
             {
-                action = new { type = "string", @enum = new[] { "list_repos", "start", "maintain", "status", "cancel" } },
+                action = new { type = "string", @enum = new[] { "list_repos", "start", "maintain", "connection", "status", "cancel" } },
                 project = S("exact repository directory name from list_repos, or omit to reuse the active repository context"),
                 task = S("complete engineering instruction for Codex (required for start and maintain). Never include secrets or other people's messages.")
             }, "action"), async (e, c) =>
@@ -691,15 +736,26 @@ public static partial class Tools
                 var trig = run.OwnerInstruction;
                 if (act is "start" or "maintain" && (run.Foreign || string.IsNullOrWhiteSpace(trig)))
                     return "NOT DONE. A direct owner request is required. Do not use another route.";
-                var reply = act switch
+                async Task<string> ExecuteJob()
                 {
-                    "status" => a.Goals.Jobs.Status(lang),
-                    "cancel" => a.Goals.Jobs.Cancel(lang),
-                    "start" or "maintain" => await a.Goals.Jobs.Start(e.Str("project"), Need(e, "task"), trig, lang, c, act == "maintain"),
-                    _ => new Reply("Operación de Codex desconocida.", Ok: false)
-                };
-                if (reply.Scene is { } sc) show(sc);
-                return Report(reply);
+                    var reply = act switch
+                    {
+                        "connection" => await a.Goals.Jobs.Connection(lang, c),
+                        "status" => await a.Goals.Jobs.ReportStatus(lang, c),
+                        "cancel" => a.Goals.Jobs.Cancel(lang),
+                        "start" or "maintain" => await a.Goals.Jobs.Start(e.Str("project"), Need(e, "task"), trig, lang, c, act == "maintain"),
+                        _ => new Reply("Operación de Codex desconocida.", Ok: false)
+                    };
+                    if (reply.Scene is { } sc) show(sc);
+                    if (act is "maintain" or "status" or "connection" && trig == run.OwnerInstruction)
+                    {
+                        run.LastReport = reply.Text;
+                        run.LastOperation = act;
+                        if (reply.Scene == null) show(new("notice", [new Notice(reply.Text)], null, 15));
+                    }
+                    return Report(reply);
+                }
+                return act == "maintain" ? await run.OncePerInstruction(run.InstructionId, act, ExecuteJob) : await ExecuteJob();
             }),
             new("studio_limits", "Check the owner's real daily request limits (RPD) in Google AI Studio.", Obj(new { model_filter = S("optional model name to filter, or empty for all") }), async (e, c) =>
             {
@@ -811,7 +867,12 @@ public static partial class Tools
                     {
                         var diag = await k.Mcp.InspectAsync(srv, repairAndSave: true, t);
                         var readyCount = diag.Count(d => d.State == "ready");
-                        return new Outcome(true, Json.Write(new { configPath = k.Mcp.ConfigPath, readyCount, total = diag.Count, servers = diag }), readyCount == diag.Count || diag.All(d => d.State is "ready" or "off"));
+                        if (readyCount == 0)
+                            return new Outcome(false, diag.Count == 0
+                                ? "No encontré servidores MCP configurados para esa selección. No se verificó ninguna reparación."
+                                : "No hay servidores activos comprobados. " + Json.Write(new { servers = diag }));
+                        return new Outcome(true, Json.Write(new { readyCount, total = diag.Count, servers = diag }),
+                            diag.All(d => d.State is "ready" or "off"));
                     }, c);
                 }
 
@@ -997,13 +1058,15 @@ public static partial class Tools
                         return Act("window.manage", new { app = "Brave", op = "new_tab" }, "Abrir pestaña en Brave", k.Hands.BraveTab, c);
                     var bw = Where(e) is { } w0 && !Desk.Own.Contains(w0.Pid) && HandsService.Browser(w0.Handle) ? w0 : Desk.All().FirstOrDefault(x => !Desk.Own.Contains(x.Pid) && HandsService.Browser(x.Handle));
                     return bw != null
-                        ? Act("window.manage", new { app = Desk.Name(bw), op = "new_tab" }, $"Open new tab in {Desk.Name(bw)}", async t => { await Desk.Focus(bw.Handle, t); return await k.Hands.Keys("ctrl+t", bw.Handle, t); }, c)
+                        ? Act("window.manage", new { app = Desk.Name(bw), op = "new_tab" }, $"Open new tab in {Desk.Name(bw)}", t => k.Hands.NewTab(bw, t), c)
                         : Act("url.open", new { host = "www.google.com" }, "Open Google in browser", t => k.Hands.Browse("https://www.google.com", t), c);
                 }
                 var w = Where(e); if (w == null || Desk.Own.Contains(w.Pid)) return Task.FromResult("NOT DONE. No such window is open."); var n = Desk.Name(w); var h = w.Handle; var told = Onscreen.Closing(run.Recent);
                 if (d == "close") return Act("window.close", new { app = n }, $"Close {n}", async t => { var ok = await Desk.Close(h, t); return new(true, ok ? $"Closed {n}." : $"I asked {n} to close, but it is still open. It may be asking the owner something, such as whether to save.", ok); }, c, named: told);
                 if (d == "close_tab") return !HandsService.Browser(h) ? Task.FromResult($"NOT DONE. {n} isn't a browser. Use close.") : Act("window.close", new { app = n, tab = true }, $"Close the tab in {n}", t => k.Hands.Keys("ctrl+w", h, t), c, named: told);
-                return Act("window.manage", new { app = n, op = d }, $"{char.ToUpperInvariant(d[0]) + d[1..]}: {n}", async t => { var ok = d switch { "minimize" => await Desk.Minimize(h, t), "maximize" => await Arrange.Maximize(h, t), "left" or "right" => await Arrange.Half(h, d == "left", t), _ => await Desk.Focus(h, t) }; return new(ok, ok ? "Done." : "The window didn't respond.", ok); }, c, async () => new(await Desk.Restore(h), ""));
+                Task<string> ArrangeWindow() => Act("window.manage", new { app = n, op = d }, $"{char.ToUpperInvariant(d[0]) + d[1..]}: {n}", async t => { var ok = d switch { "minimize" => await Desk.Minimize(h, t), "maximize" => await Arrange.Maximize(h, t), "left" or "right" => await Arrange.Half(h, d == "left", t), _ => await Desk.Present(w, t) }; return new(ok, ok ? "Done." : "The window didn't respond.", ok); }, c, async () => new(await Desk.Restore(h), ""));
+                if (d != "minimize" || run.OwnerInstruction.Length == 0) return ArrangeWindow();
+                return run.OncePerInstruction(run.InstructionId, "minimize:" + e.Str("app")?.Trim().ToUpperInvariant(), ArrangeWindow);
             }),
             new("file_find", "Find the owner's files or folders on this PC from the way they describe them: exam papers, invoices, videos, pictures. Use only for file requests. Names need not be exact, and PDFs are looked into when their names say nothing. Never ask the owner for the exact name: search with their words, then open the best fit with file_open.", Obj(new { name = S("the telling words of their description, in English letters, e.g. 'class 9 paper pattern'"), kind = new { type = "string", @enum = new[] { "pdf", "photo", "video", "audio", "excel", "word", "ppt", "zip", "any" } }, folder = new { type = "string", @enum = new[] { "downloads", "desktop", "documents", "pictures", "videos", "music", "screenshots", "any" } } }, "name"), async (e, c) =>
             {
@@ -1022,7 +1085,8 @@ public static partial class Tools
                     return Report(await a.LaunchShortcut(shortcut, owner, lang, c, run));
                 }
                 if (!HandsService.Openable(p)) return "That kind of file can run code, so only the owner opens it.";
-                return await Act("file.open", new { path = p }, $"Open {Path.GetFileName(p)}", t => k.Hands.OpenFile(p, t), c);
+                Task<string> OpenDocument() => Act("file.open", new { path = p }, $"Open {Path.GetFileName(p)}", t => run.FollowOpening(k.Hands.OpenFile(p, t)), c);
+                return await (run.OwnerInstruction.Length == 0 ? OpenDocument() : run.OncePerInstruction(run.InstructionId, "open:" + p.ToUpperInvariant(), OpenDocument));
             }),
             new("remind", "Remind the owner of something at a time. It needs no matching task: use their own words.", Obj(new { about = S("what"), when = S("e.g. 'in 20 minutes' or 'tomorrow 5 pm'") }, "about", "when"), (e, c) =>
             {
@@ -1035,9 +1099,9 @@ public static partial class Tools
                 var cols = e.GetProperty("columns").EnumerateArray().Select(x => x.ToString()).ToArray(); var rows = e.GetProperty("rows").EnumerateArray().Select(r => r.EnumerateArray().Select(x => x.ToString()).ToArray()).ToArray(); Part body = cols.Length == 2 ? new Facts([.. rows.Select(r => new FactItem(r[0], r[1]))]) : new Comparison(cols, rows);
                 show(new Scene("research", [new Headline(Need(e, "title")), body], e.Str("source"), 30).Checked(Paths.In("media"))); return Task.FromResult("It will appear with your answer.");
             }),
-        };
+        });
         // Connected accounts add their own tools; without a connection they simply don't exist.
-        list.AddRange(ConversationTools(k, a, run, lang, Where, Report, show));
+        list.AddRange(ConversationTools(k, a, run, lang, Where, Report, show, bindings));
         list.AddRange(k.MoreTools.Where(t => t.Ready?.Invoke() != false).Select(t => t with { Run = async (e, c) => { run.Private = true; var r = await t.Run(e, c); return Outside(t.Name) ? Wrap(t.Name, r) : r; } }));
 
         // Ready external MCP servers configured by the owner in mcp.json expose their native tools directly.
@@ -1081,6 +1145,7 @@ public static partial class Tools
                 return tool.Run(args, token);
             } };
         }
+        bindings.Observe(list);
         return list;
     }
 }

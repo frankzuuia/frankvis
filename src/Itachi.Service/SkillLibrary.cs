@@ -56,7 +56,7 @@ internal sealed partial class SkillLibrary(string data)
         return result;
     }
 
-    internal async Task<string> Search(string query, CancellationToken c)
+    internal async Task<string> Search(string query, CancellationToken c, bool localOnly = false)
     {
         var user = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
         var sources = new[] { Path.Combine(user, ".codex", "skills"), Path.Combine(user, ".agents", "skills"),
@@ -83,7 +83,7 @@ internal sealed partial class SkillLibrary(string data)
             candidates.Add((g.Key, g.Name, g.Description, g.Source));
         }
         var offline = false;
-        try
+        if (!localOnly) try
         {
             var catalog = Json.Read<JsonElement>(await Client.GetStringAsync(Public, c));
             foreach (var dir in catalog.EnumerateArray())
@@ -129,6 +129,7 @@ internal sealed partial class SkillLibrary(string data)
     internal void Show(Plan[] plans, Guid turn) =>
         Interlocked.Exchange(ref displayed, new(plans, turn, DateTime.UtcNow.AddMinutes(10)));
     internal void Forget() => Interlocked.Exchange(ref displayed, null);
+    internal bool Showing(Guid turn) => Volatile.Read(ref displayed)?.Turn == turn;
     internal Display? Pending(Guid turn)
     {
         var view = Volatile.Read(ref displayed);

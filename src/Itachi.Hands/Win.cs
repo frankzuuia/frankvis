@@ -25,6 +25,7 @@ static class Win
     [DllImport("user32.dll")] public static extern bool BringWindowToTop(nint h);
     [DllImport("user32.dll")] public static extern uint GetQueueStatus(uint flags);
     [DllImport("user32.dll")] public static extern bool ShowWindow(nint h, int c);
+    [DllImport("user32.dll")] public static extern bool ShowWindowAsync(nint h, int c);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(nint h, StringBuilder s, int n);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(nint h, StringBuilder s, int n);
     [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(nint h, out uint pid);
@@ -124,16 +125,42 @@ public static class Desk
         return All().Where(w => !Own.Contains(w.Pid)).Select(w => (w, s: Math.Max(Match.Score(q, Name(w)), Math.Max(Match.Score(q, w.App), Match.Score(q, w.Title) * .8)))).Where(x => x.s >= .72).OrderByDescending(x => x.s).Select(x => x.w).FirstOrDefault();
     }
 
+    public static bool InFront(Win32Window target) =>
+        target.Handle != 0 && target.Pid != 0 && Win.GetForegroundWindow() == target.Handle &&
+        Win.Pid(target.Handle) == target.Pid && Win.IsWindowVisible(target.Handle) && !Win.IsIconic(target.Handle);
+
+    // Keep the resolved process identity across discovery, activation and verification.
+    public static async Task<bool> Present(Win32Window target, CancellationToken c = default)
+    {
+        c.ThrowIfCancellationRequested();
+        if (target.Pid == 0 || Own.Contains(target.Pid) || Win.Pid(target.Handle) != target.Pid ||
+            !await Focus(target.Handle, c)) return false;
+        await Task.Delay(85, c);
+        return InFront(target);
+    }
+
     /// <returns>True only when the window is really in front afterwards.</returns>
     public static async Task<bool> Focus(nint h, CancellationToken c = default)
     {
         c.ThrowIfCancellationRequested();
-        if (!Win.IsWindow(h)) return false;
-        if (Win.IsIconic(h)) Win.ShowWindow(h, 9);
-        bool Visible() => Win.GetForegroundWindow() == h && !Win.IsIconic(h) && Win.IsWindowVisible(h);
+        var pid = Win.Pid(h);
+        if (pid == 0) return false;
+        bool Visible() => Win.GetForegroundWindow() == h && Win.Pid(h) == pid && !Win.IsIconic(h) && Win.IsWindowVisible(h);
+        if (Win.IsIconic(h))
+        {
+            // Let the browser process the restore before trying to activate its window.
+            Win.ShowWindowAsync(h, 9); // SW_RESTORE
+            for (int i = 0; i < 24 && Win.IsIconic(h); i++)
+            {
+                if (Win.Pid(h) != pid) return false;
+                await Task.Delay(50, c);
+            }
+            if (Win.IsIconic(h)) return false;
+        }
         for (int i = 0; i < 6; i++)
         {
             c.ThrowIfCancellationRequested();
+            if (Win.Pid(h) != pid) return false;
             if (Visible()) return true;
             // Worker threads servicing Live may not have a UI message queue yet.
             _ = Win.GetQueueStatus(0x04FF);
@@ -152,7 +179,7 @@ public static class Desk
                 if (linkedTarget) Win.AttachThreadInput(mine, target, false);
                 if (linked) Win.AttachThreadInput(mine, foreground, false);
             }
-            if (i == 3 && !Visible())
+            if (i == 3 && !Visible() && Win.Pid(h) == pid)
             {
                 try { Uia.Auto.ElementFromHandle(h).SetFocus(); }
                 catch (COMException) { }
@@ -163,7 +190,15 @@ public static class Desk
     }
 
     public static async Task<bool> Minimize(nint h, CancellationToken c = default) { Win.ShowWindow(h, 6); await Task.Delay(120, c); return Win.IsIconic(h); }
-    public static async Task<bool> Restore(nint h, CancellationToken c = default) { Win.ShowWindow(h, 9); await Task.Delay(120, c); return !Win.IsIconic(h); }
+    public static async Task<bool> Restore(nint h, CancellationToken c = default)
+    {
+        c.ThrowIfCancellationRequested();
+        var target = Of(h);
+        if (target.Pid == 0 || Own.Contains(target.Pid)) return false;
+        Win.ShowWindowAsync(h, 9);
+        await Task.Delay(120, c);
+        return await Present(target, c);
+    }
     /// <summary>Asks politely, exactly like pressing the close button, so an unsaved document still gets to object.</summary>
     public static async Task<bool> Close(nint h, CancellationToken c = default) { Win.PostMessage(h, 0x10, 0, 0); for (int i = 0; i < 15 && Win.IsWindow(h); i++) await Task.Delay(100, c); return !Win.IsWindow(h); }
 }

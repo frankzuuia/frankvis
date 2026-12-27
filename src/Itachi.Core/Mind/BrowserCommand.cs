@@ -7,7 +7,7 @@ public static partial class BrowserCommand
     public const string GoogleStudio = "https://aistudio.google.com/";
     public const string MiniMax = "https://agent.minimax.io/";
 
-    [GeneratedRegex(@"^(?:por favor[, ]+)?(?:abre|abrir|abra|[aá]breme|visita|entra a|ve a|inicia|open)\s+(?:(?:en )?(?<brave>brave)(?:[, ]+en)?[, ]+)?(?:(?:una? |la )?(?:nueva )?(?:pesta[ñn]a|ventana)(?: nueva)?(?: de| con| para)?\s+)?(?<site>google\s+(?:(?:a[ .]?i|i[ .]?a|ey ai)\s*)?i?e?studio|mini[ -]?max(?: agent| code)?|google|youtube|gmail|github|chatgpt|whatsapp|gemini|(?:https?://)?[\w-]+(?:\.[\w-]+)+(?:/\S*)?)(?: en (?:una |la )?(?:pesta[ñn]a nueva|nueva pesta[ñn]a))?(?: (?:en|con|de) (?:el navegador )?(?<brave>brave))?(?: por favor)?[.!]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^(?:por favor[, ]+)?(?:abre|abrir|abra|[aá]breme|visita|entra a|ve a|inicia|open)\s+(?:(?:en )?(?<brave>brave)(?:[, ]+en)?[, ]+)?(?:(?:una? |la )?(?<fresh>nueva )?(?:pesta[ñn]a|ventana)(?<fresh> nueva)?(?: de| con| para)?\s+)?(?<site>google\s+(?:(?:a[ .]?i|i[ .]?a|ey ai)\s*)?i?e?studio|mini[ -]?max(?: agent| code)?|google|youtube|gmail|github|chatgpt|whatsapp|gemini|(?:https?://)?[\w-]+(?:\.[\w-]+)+(?:/\S*)?)(?: en (?:una |la )?(?<fresh>pesta[ñn]a nueva|nueva pesta[ñn]a))?(?: (?:en|con|de) (?:el navegador )?(?<brave>brave))?(?: por favor)?[.!]*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Site();
 
     [GeneratedRegex(@"^(?:(?:abre|abrir|[aá]breme) )?(?:brave[, ]+)?(?:una |la )?(?:nueva )?pesta[ñn]a(?: nueva)? (?:en|de) brave[.!]*$|^(?:abre |abrir )?brave[, ]+(?:una )?(?:pesta[ñn]a nueva|nueva pesta[ñn]a)[.!]*$", RegexOptions.IgnoreCase)]
@@ -27,6 +27,8 @@ public static partial class BrowserCommand
             site = GoogleStudio;
         else if (!site.Contains('.') && site.StartsWith("mini", StringComparison.OrdinalIgnoreCase)) site = MiniMax;
         else if (!m.Groups["brave"].Success) return null;
-        return new("url.open", "es", new() { ["site"] = site, ["browser"] = "brave" });
+        var command = new Intent("url.open", "es", new() { ["site"] = site, ["browser"] = "brave" });
+        if (m.Groups["fresh"].Success) command.Slots["new_tab"] = "1";
+        return command;
     }
 }

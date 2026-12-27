@@ -77,6 +77,8 @@ public sealed class Host : IDisposable
         k.On("audio", async _ => await Itachi.Voice.Devices.List());
         k.Connectors ??= new(k);
         k.On("connectors", _ => Task.FromResult<object?>(k.Connectors.Report())); k.On("connectors.sync", async _ => { await k.Connectors.SyncAll(true, _stop.Token); return k.Connectors.Report(); });
+        var accounts = new AccountSummary(k);
+        k.On("accounts", async _ => await accounts.Read(_stop.Token));
         k.On("mcp.status", _ => Task.FromResult<object?>(k.Mcp.StatusReport()));
         k.On("mcp.reload", async _ => { await k.Mcp.ReloadAsync(_stop.Token); return k.Mcp.StatusReport(); });
         k.On("google.signin", async _ => await k.Connectors.Google.SignIn(u => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(u) { UseShellExecute = true }), _stop.Token)); k.On("google.signout", async _ => { await k.Connectors.Google.SignOut(_stop.Token); return new { ok = true }; });

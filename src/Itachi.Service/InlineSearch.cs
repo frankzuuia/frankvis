@@ -18,7 +18,7 @@ internal sealed class InlineSearch(Kernel k)
     internal static bool ContainsSecretOrPath(string query) =>
         Regex.IsMatch(query, @"[A-Za-z]:\\|\b(?:AIza|sk-|gsk_)[\w-]{10,}|[\w.+-]+@[\w-]+\.[\w.-]+", RegexOptions.CultureInvariant);
 
-    internal static Reply? Parse(JsonElement root, string lang)
+    internal static Reply? Parse(JsonElement root, string lang, ICollection<Uri>? citations = null)
     {
         if (!root.TryGetProperty("steps", out var steps) || steps.ValueKind != JsonValueKind.Array) return null;
         var sources = new Dictionary<string, string>();
@@ -45,6 +45,7 @@ internal sealed class InlineSearch(Kernel k)
             }
         }
         if (!searched || lines.Count == 0) return null;
+        if (citations != null) foreach (var link in sources.Keys) citations.Add(new Uri(link));
         var answer = Regex.Replace(string.Join(" ", lines), @"\[([^\]]+)\]\(https?://[^)]+\)", "$1");
         answer = Regex.Replace(answer, @"https?://\S+|[*#\x60]|\[\d+\]", "").Trim();
         if (answer.Length == 0) return null;
@@ -52,7 +53,7 @@ internal sealed class InlineSearch(Kernel k)
         return new(answer, new("research", [new Headline(lang == "es" ? "Investigación" : "Research"), new Notice(answer)], source, 24), lang, "web.answer");
     }
 
-    internal async Task<Reply> Answer(string query, string lang, CancellationToken c)
+    internal async Task<Reply> Answer(string query, string lang, CancellationToken c, ICollection<Uri>? citations = null)
     {
         c.ThrowIfCancellationRequested();
         bool es = lang == "es";
@@ -82,7 +83,8 @@ internal sealed class InlineSearch(Kernel k)
                     root.TryGetProperty("usage", out var usage);
                     long Count(string field) => usage.ValueKind == JsonValueKind.Object ? (long)(usage.Num(field) ?? 0) : 0;
                     k.Usage.Add("gemini", Count("total_input_tokens"), Count("total_output_tokens"));
-                    if (Parse(root, lang) is { } answer) return answer;
+                    if (root.Str("status") is "failed" or "cancelled" or "incomplete") return Missing();
+                    if (Parse(root, lang, citations) is { } answer) return answer;
                 }
                 Log.Info($"Search: no cited answer ({(int)response.StatusCode})");
             }
@@ -92,7 +94,8 @@ internal sealed class InlineSearch(Kernel k)
         c.ThrowIfCancellationRequested();
         try
         {
-            if (!timeout.IsCancellationRequested && k.Cortex.Available())
+            // A text-only research result cannot establish the origin of an installable file.
+            if (citations == null && !timeout.IsCancellationRequested && k.Cortex.Available())
             {
                 var fallback = await Research.Topic(k, query, lang, timeout.Token, inline: true);
                 if (fallback.Ok && fallback.Scene != null) return fallback with { Intent = "web.answer" };

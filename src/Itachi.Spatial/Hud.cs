@@ -181,23 +181,59 @@ public sealed class VoicePanel(Engine e, Words w) : Panel(e, w)
 /// <summary>Which of the owner's accounts are really connected. Nothing here pretends to be live.</summary>
 public sealed class LinksPanel(Engine e, Words w) : Panel(e, w)
 {
-    public override string Id => "links"; public override string Name => "Cuentas"; public (string Id, string State)[] Items = [];
-    static (string Icon, string Name) Look(string id) => id switch { "calendar" => ("\uE787", "Calendario"), "drive" => ("\uE753", "Drive"), "github" => ("\uE943", "GitHub"), "gmail" => ("\uE715", "Gmail"), "phone" => ("\uE8EA", "Teléfono"), "sheets" => ("\uE80A", "Hojas"), "youtube" => ("\uE714", "YouTube"), _ => ("\uE71B", id.Length > 0 ? char.ToUpperInvariant(id[0]) + id[1..] : id) };
-    public override void Build() { W = 440; H = 56 + Math.Max(1, (Items.Length + 1) / 2) * 44 + 10; }
+    public override string Id => "links";
+    public override string Name => "Cuentas";
+    public sealed record Account(string Id, string State);
+    public sealed record Count(int Ready, int Total);
+    public sealed record Summary(Account[] Accounts, Count Mcp, Count Skills);
+    public Summary? Data;
+    public override void Build() { W = 440; H = 216; }
     protected override void Paint()
     {
-        int on = Items.Count(i => i.State is "ready" or "connected" or "ok"); Head("CUENTAS", Items.Length > 0 ? $"{on} de {Items.Length} conectadas" : null); if (Items.Length == 0) { Text("Esperando al servicio.", Role.Body, 15, 22, 58, W - 44, Tone.Mist, .1f, 1); return; }
-        for (int i = 0; i < Items.Length; i++)
+        var view = Data;
+        Head("CUENTAS", view == null ? null : $"{view.Accounts.Count(a => a.State == "connected")} de {view.Accounts.Length} conectadas");
+        if (view == null) { Text("Esperando al servicio…", Role.Body, 15, 22, 58, W - 44, Tone.Mist, .1f, 1); return; }
+        for (int i = 0; i < view.Accounts.Length; i++)
         {
-            var (id, st) = Items[i]; var (ic, n) = Look(id); bool ok = st is "ready" or "connected" or "ok"; float cw = (W - 44) / 2, x = 20 + i % 2 * (cw + 4), y = 54 + i / 2 * 44, d = .1f + i * .05f, q = Show(d, .4f); Arc(x + 16, y + 17, 15, 1.3f, 0, Mo.Out(q), (ok ? Tone.Good : Accent).Al(q), ok ? .4f : .1f); Text(ic, Role.Icon, 14, x + 1, y + 10, 30, ok ? Tone.Good : Ink, d, 1, -4, center: true, hot: 0);
-            Text(n, Role.Label, 14.5f, x + 40, y - 1, cw - 42, Tone.Ice, d, 1, hot: 0); Text(ok ? "Conectado" : st == "setup" ? "Sin configurar" : st, Role.Body, 12.5f, x + 40, y + 17, cw - 42, ok ? Tone.Good : Tone.Faint, d + .05f, 1, hot: 0);
+            var (id, state) = view.Accounts[i];
+            var (icon, name) = id switch
+            {
+                "calendar" => ("\uE787", "Calendario"), "drive" => ("\uE753", "Drive"),
+                "github" => ("\uE943", "GitHub"), "chatgpt" => ("\uE8BD", "ChatGPT"), _ => ("\uE71B", id)
+            };
+            var caption = state switch
+            {
+                "connected" => id == "chatgpt" ? "Sesión en Codex" : "Conectado",
+                "setup" => "Sin vincular", "waiting" => "Por comprobar", "broken" => "Revisar conexión",
+                "unavailable" => "Codex no disponible", _ => "Sin verificar"
+            };
+            float x = 22 + i % 2 * 202, y = 52 + i / 2 * 43, d = .1f + i * .05f, q = Show(d, .4f);
+            if (id is "calendar" or "drive" or "github")
+            {
+                Touches.Add(new("connections", x, y, 190, 39));
+                if (Hover && In(x, y, 190, 39)) caption = "Abrir conexiones  ›";
+            }
+            bool ok = state == "connected";
+            Arc(x + 16, y + 17, 15, 1.3f, 0, Mo.Out(q), (ok ? Tone.Good : Accent).Al(q), ok ? .4f : .1f);
+            Text(icon, Role.Icon, 14, x + 1, y + 10, 30, ok ? Tone.Good : Ink, d, 1, -4, center: true, hot: 0);
+            Text(name, Role.Label, 14.5f, x + 40, y - 1, 154, Tone.Ice, d, 1, hot: 0);
+            Text(caption, Role.Body, 12.5f, x + 40, y + 17, 154, ok ? Tone.Good : Tone.Faint, d + .05f, 1, hot: 0);
         }
+        Line(22, 143, W - 22, 143, 1, Accent.Al(.36f * Show(.28f, .35f)));
+        void Meter(int x, string title, Count count, string label)
+        {
+            Text(title, Role.Label, 15, x, 153, 80, Tone.Ice, .3f, 1, hot: 0);
+            Text($"{count.Ready}/{count.Total}", Role.Numeral, 18, x + 70, 150, 112, count.Ready > 0 ? Tone.Good : Ink, .3f, 1, right: true, hot: 0);
+            Text(label, Role.Body, 12.5f, x, 175, 190, Tone.Faint, .35f, 1, hot: 0);
+        }
+        Meter(24, "MCP", view.Mcp, "Conectados / configurados");
+        Meter(226, "Skills", view.Skills, "Con prueba / instaladas");
     }
 }
 
 public sealed partial class App
 {
-    readonly Readings _read = new(); Cockpit _pit = null!; bool _hud; (string, string)[] _links = []; double _hudSince; static readonly string[] LeftSide = ["vitals", "cores", "voice"], RightSide = ["today", "drives", "links"];
+    readonly Readings _read = new(); Cockpit _pit = null!; bool _hud; LinksPanel.Summary? _links; double _nextLinks; bool _fetchingLinks; double _hudSince; static readonly string[] LeftSide = ["vitals", "cores", "voice"], RightSide = ["today", "drives", "links"];
     static bool Fixed(string id) => id == "dock" || LeftSide.Contains(id) || RightSide.Contains(id);
     string Key(string id) => _hud && Fixed(id) ? "hud:" + id : id;
 
@@ -211,14 +247,28 @@ public sealed partial class App
     bool Lit(string id) => id switch { "deep" => _eye.Deep, "type" => _typing, "talk" => _mic || _eye.State == State.Listening && !_preview, "review" => Of("review") is { Leaving: < 0 }, "hud" => false, _ when id.StartsWith("show.") => Of(id[5..]) is { Leaving: < 0 }, _ => false };
     bool Widget(string id)
     {
-        Panel? p = id switch { "vitals" => new VitalsPanel(_e, _t, _read), "cores" => new CoresPanel(_e, _t, _read), "drives" => new DrivesPanel(_e, _t, _read), "voice" => new VoicePanel(_e, _t), "links" => new LinksPanel(_e, _t) { Items = _links }, _ => null };
+        Panel? p = id switch { "vitals" => new VitalsPanel(_e, _t, _read), "cores" => new CoresPanel(_e, _t, _read), "drives" => new DrivesPanel(_e, _t, _read), "voice" => new VoicePanel(_e, _t), "links" => new LinksPanel(_e, _t) { Data = _links }, _ => null };
         if (p == null) return false; Open(p); if (id == "links") _ = Links(); return true;
     }
     async Task Links()
     {
-        if (!_online) return;
-        try { var s = await _core.Call("status"); if (!s.TryGetProperty("connectors", out var c)) return; var l = c.EnumerateArray().Select(x => (x.GetProperty("id").GetString() ?? "", x.GetProperty("state").GetString() ?? "")).ToArray(); Draw(() => { _links = l; if (Of("links") is LinksPanel { Leaving: < 0 } p && p.Items.Length != l.Length) { p.Items = l; p.Build(); Touch(p); Flow(); } else if (Of("links") is LinksPanel q) q.Items = l; }); }
+        if (!_online || _fetchingLinks || Of("links") is not LinksPanel { Leaving: < 0 }) return;
+        _fetchingLinks = true;
+        LinksPanel.Summary? result = null;
+        try
+        {
+            var data = await _core.Call("accounts");
+            result = Itachi.Core.Json.Read<LinksPanel.Summary>(data.GetRawText());
+            if (result is not { Accounts.Length: 4, Mcp: not null, Skills: not null }) result = null;
+        }
         catch (Exception e) { Log.Error("links", e); }
+        Draw(() =>
+        {
+            _fetchingLinks = false;
+            _nextLinks = _now + 5;
+            _links = _online ? result : null;
+            if (Of("links") is LinksPanel p) p.Data = _links;
+        });
     }
 
     /// <summary>Stacks the windows at each side of the cockpit. Any the owner has moved stays where it was put, and the others make room for it.</summary>
@@ -253,6 +303,8 @@ public sealed partial class App
     }
     void StepHud(float dt)
     {
+        if (_links != null && !_online) { _links = null; if (Of("links") is LinksPanel p) p.Data = null; }
+        if (!_hidden && _online && !_fetchingLinks && _now >= _nextLinks && Of("links") is LinksPanel { Leaving: < 0 }) _ = Links();
         // Left alone for half a minute the cockpit stops moving and only its readings change, so it costs next to nothing to leave open.
         if (_hud && (_eye.State != State.Ambient || _eye.Deep && !_held || _panels.Any(p => p.Hover || p.Held))) _hudSince = _now; _eye.Hud = _hud && _now - _hudSince < 30;
         _pit.In.Step(dt); _pit.B = _work.Bottom; _pit.Online = _online; _pit.Mic = _mic; _pit.R = _read; _pit.VoiceState = _wakeOn ? "Di «Jarvis»" : "Micrófono apagado"; _pit.SettleDense(dt); var (lx, ly) = _eye.Gaze; _pit.Lean = _still ? default : new(lx / .36f, ly / .30f); if (_pit.Dim) _pit.Luma = 0; foreach (var p in _panels) p.Drift = _hud ? _pit.Lean * (p.Id == "dock" ? new Vector2(-5, -3) : Fixed(p.Id) ? new Vector2(-7, -5) : new Vector2(-12, -7)) : default;

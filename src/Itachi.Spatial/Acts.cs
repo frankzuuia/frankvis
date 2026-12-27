@@ -58,6 +58,20 @@ public sealed partial class App
             case "hud": Hud(!_hud); break;
             case "hud.on": PanelVisibility(true); break;
             case "hud.off": PanelVisibility(false); break;
+            case "connections":
+                if (!_online) return "Servicio desconectado.";
+                var settings = Path.Combine(AppContext.BaseDirectory, "ItachiSettings.exe");
+                if (!File.Exists(settings)) settings = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "app", "ItachiSettings.exe"));
+                if (!File.Exists(settings)) return "No se encontró el panel de configuración.";
+                try
+                {
+                    System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(settings)
+                    {
+                        UseShellExecute = false, ArgumentList = { "Connections" }
+                    })?.Dispose();
+                }
+                catch (System.ComponentModel.Win32Exception failure) { Log.Error("connections", failure); }
+                break;
             case "dim": _pit.Dim = !_pit.Dim; break;
             case "review": if (Of("review") is { Leaving: < 0 } c) { c.Dismiss(); Rects(); } else OpenReview(); break;
             case "boot": Boot(); break;

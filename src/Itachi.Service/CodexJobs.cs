@@ -79,7 +79,7 @@ internal sealed class CodexJobs(Kernel k) : IDisposable
             Path.TrimEndingDirectorySeparator(path) + Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase));
     }
 
-    static string? Cli()
+    internal static string? Cli()
     {
         const string family = "OpenAI.Codex_2p2nqsd0c76g0";
         try
@@ -155,10 +155,30 @@ internal sealed class CodexJobs(Kernel k) : IDisposable
         }
     }
 
+    internal async Task<Reply> Connection(string lang, CancellationToken c)
+    {
+        var destination = Bound();
+        if (destination == null)
+            return new("No pude verificar el hilo, el proyecto y la rama vinculados. No se envió nada.",
+                Lang: lang, Intent: "codex", Ok: false);
+        var login = await AccountSummary.Probe(c, destination.Home);
+        c.ThrowIfCancellationRequested();
+        if (login != "connected" || Bound() != destination)
+            return new("No pude confirmar la sesión de Codex en el destino configurado. No se envió nada.",
+                Lang: lang, Intent: "codex", Ok: false);
+        var name = Path.GetFileName(destination.Root);
+        return new($"Sesión de Codex iniciada. Verifiqué el hilo de {name} en develop. " +
+            (Last(destination.Root) == null ? "Aún no hay encargos. " : "") +
+            "Esta consulta no envió ninguna tarea.", Lang: lang, Intent: "codex");
+    }
+
+    internal Task<Reply> ReportStatus(string lang, CancellationToken c) =>
+        Pinned && Last() == null ? Connection(lang, c) : Task.FromResult(Status(lang));
+
     internal Reply Status(string lang = "es")
     {
         var last = Last();
-        if (last == null) return new("Aún no se han ejecutado tareas en Codex.", Lang: lang, Intent: "codex", Ok: false);
+        if (last == null) return new("No hay encargos de Codex en el historial.", Lang: lang, Intent: "codex");
         var title = "Codex en " + Path.GetFileName(last.Root);
         if (last.State == "running")
             return new(title + (active != null ? " sigue trabajando." : " se interrumpió. No repetí la tarea."), Lang: lang, Intent: "codex");

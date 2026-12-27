@@ -17,9 +17,12 @@ public sealed partial class HandsService
 
     // Bind to the exact visible workbook window. Never start Office, open a file or edit a cell.
     static object WorkbookView(nint h)
+        => WorkbookInterface(h, requireActive: true);
+
+    static object WorkbookInterface(nint h, bool requireActive)
     {
         Guard(h);
-        if (!WorkbookWindow(h) || Win.GetForegroundWindow() != h || Win.IsIconic(h))
+        if (!WorkbookWindow(h) || (requireActive && (Win.GetForegroundWindow() != h || Win.IsIconic(h))))
             throw new InvalidOperationException("La ventana del libro no está activa.");
         var desk = FindWindowExW(h, 0, "XLDESK", null);
         var grid = desk == 0 ? 0 : FindWindowExW(desk, 0, "EXCEL7", null);
@@ -63,7 +66,8 @@ public sealed partial class HandsService
         return new(ok, ok ? $"Hoja activa: {after.Active}." : "No se confirmó la hoja solicitada.", ok, new { before.Active, selected = after.Active });
     }
 
-    public sealed record CellInfo(long Window, string Book, string Sheet, string Cell, string Display, string? Formula, bool Empty);
+    public sealed record CellInfo(long Window, string Book, string Sheet, string Cell, string Display, string? Formula, bool Empty,
+        string? ValueDigest = null);
     static dynamic SingleCell(dynamic sheet, string address)
     {
         if (string.IsNullOrEmpty(address) || !address.All(char.IsAsciiLetterOrDigit))
@@ -80,8 +84,77 @@ public sealed partial class HandsService
         dynamic view = WorkbookView(h);
         dynamic sheet = view.ActiveSheet;
         dynamic cell = SingleCell(sheet, address);
+        object? value = cell.Value2;
         return new(h.ToInt64(), (string)sheet.Parent.FullName, (string)sheet.Name, address, (string)cell.Text,
-            (bool)cell.HasFormula ? (string)cell.Formula : null, (object?)cell.Value2 == null && !(bool)cell.HasFormula);
+            (bool)cell.HasFormula ? (string)cell.Formula : null, value == null && !(bool)cell.HasFormula,
+            Itachi.Core.Ids.Hash(Itachi.Core.Json.Write(value)));
+    }
+
+    public static bool CurrentWorkbook(nint h, string path)
+        => MatchesWorkbook(h, path, requireActive: true);
+
+    // Background access is limited to identifying the workbook, never reading or editing cells.
+    static bool MatchesWorkbook(nint h, string path, bool requireActive)
+    {
+        try
+        {
+            dynamic view = WorkbookInterface(h, requireActive);
+            var fullName = (string)view.ActiveSheet.Parent.FullName;
+            return string.Equals(fullName, path, StringComparison.OrdinalIgnoreCase) &&
+                (!requireActive || (Win.GetForegroundWindow() == h && !Win.IsIconic(h)));
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or COMException) { return false; }
+    }
+
+    static Win32Window? FindWorkbook(string path, IEnumerable<Win32Window> windows)
+    {
+        var name = Path.GetFileNameWithoutExtension(path);
+        if (!Path.IsPathFullyQualified(path) || name.Length == 0) return null;
+        return windows.FirstOrDefault(w => WorkbookWindow(w.Handle) &&
+            w.Title.Contains(name, StringComparison.OrdinalIgnoreCase) &&
+            MatchesWorkbook(w.Handle, path, requireActive: false));
+    }
+
+    public static async Task<Win32Window?> ShowWorkbook(string path, CancellationToken c)
+    {
+        c.ThrowIfCancellationRequested();
+        if (!InputArmed || FindWorkbook(path, Desk.All()) is not { } target) return null;
+        if (!await Desk.Present(target, c) || !CurrentWorkbook(target.Handle, path)) return null;
+        return Desk.Of(target.Handle);
+    }
+
+    public static Outcome ClearCells(CellInfo[] inspected, CancellationToken c)
+    {
+        c.ThrowIfCancellationRequested();
+        if (inspected.Length == 0) return new(false, "Falta identificar las celdas.");
+        var first = inspected[0];
+        var h = (nint)first.Window;
+        dynamic view = WorkbookView(h);
+        dynamic sheet = view.ActiveSheet;
+        bool Available() => (string)sheet.Parent.FullName == first.Book && (string)sheet.Name == first.Sheet &&
+            !(bool)sheet.Parent.ReadOnly && !(bool)sheet.ProtectContents && (int)view.SelectedSheets.Count == 1 &&
+            (string)view.ActiveSheet.Name == first.Sheet && Win.GetForegroundWindow() == h;
+        if (!Available()) return new(false, "Verifica el libro, la protección y que solo haya una hoja seleccionada.");
+        dynamic? range = null;
+        foreach (var item in inspected)
+        {
+            c.ThrowIfCancellationRequested();
+            if (item.Window != first.Window || item.Book != first.Book || item.Sheet != first.Sheet ||
+                InspectCell(h, item.Cell) != item) return new(false, "Cambió la selección o el contenido.");
+            dynamic cell = SingleCell(sheet, item.Cell);
+            if ((bool)cell.HasArray) return new(false, "La selección incluye una fórmula matricial.");
+            range = range is null ? cell : sheet.Application.Union(range, cell);
+        }
+        if (!Available() || range is null || (long)range.CountLarge != inspected.Length ||
+            inspected.Any(item => InspectCell(h, item.Cell) != item))
+            return new(false, "La selección cambió antes de borrar.");
+        c.ThrowIfCancellationRequested();
+        range.ClearContents();
+        var addresses = inspected.Select(x => x.Cell).ToArray();
+        var verified = Available() && addresses.All(cell => InspectCell(h, cell) is { Empty: true } current &&
+            current.Sheet == first.Sheet && current.Book == first.Book);
+        return new(true, verified ? $"Contenido borrado en {first.Sheet} · {string.Join(", ", addresses)}."
+            : "Excel recibió el borrado. No pude verificar todas las celdas.", verified, new { first.Sheet, addresses });
     }
 
     public static bool LocalFormula(string formula)

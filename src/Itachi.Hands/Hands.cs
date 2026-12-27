@@ -427,14 +427,18 @@ public sealed partial class HandsService(IPointer? pointer = null)
         if (Nick.TryGetValue(q, out var full)) q = full;
         if (q is "navegador" or "mi navegador" or "el navegador" or "browser" or "my browser" or "internet")
         {
-            if (Desk.All().FirstOrDefault(w => !Desk.Own.Contains(w.Pid) && Browser(w.Handle)) is { } bw)
+            if (Desk.All().FirstOrDefault(w => PublicBrowser(w)) is { } bw)
             {
-                var ok = await Desk.Focus(bw.Handle, c);
-                return new(ok, ok ? $"{Desk.Name(bw)} está al frente." : $"{Desk.Name(bw)} está abierto.", ok, new { bw.Title, already = true });
+                var ok = await Desk.Present(bw, c);
+                return new(ok, ok ? $"{Desk.Name(bw)} está al frente." : $"No pude traer {Desk.Name(bw)} al frente.", ok, new { bw.Title, already = true });
             }
             return await Browse("https://www.google.com", c);
         }
-        if (Desk.Find(q) is { } up && Match.Score(q, Desk.Name(up)) >= .9) { var ok = await Desk.Focus(up.Handle, c); return new(ok, ok ? $"{Desk.Name(up)} is in front." : $"{Desk.Name(up)} is open, but Windows wouldn't let me bring it forward.", ok, new { up.Title, already = true }); }
+        if (Desk.Find(q) is { } up && !IsPrivateBrowserWindow(up.App, up.Title) && (Match.Norm(up.App) == q || Match.Score(q, Desk.Name(up)) >= .9))
+        {
+            var ok = await Desk.Present(up, c);
+            return new(ok, ok ? $"{Desk.Name(up)} está al frente." : $"No pude traer {Desk.Name(up)} al frente.", ok, new { up.Title, already = true });
+        }
         var shortcuts = await Task.Run(() => DesktopLinks().Concat(MenuLinks()).ToList(), c);
         double Score(string name) => Math.Max(Match.Score(original, name), Match.Score(q, name));
         var exact = shortcuts.Where(a => Score(a.Name) == 1).ToList();
@@ -446,18 +450,29 @@ public sealed partial class HandsService(IPointer? pointer = null)
         return await LaunchInstalled(hits[0].a, Score, c);
     }
 
-    static async Task<Outcome> LaunchInstalled((string Name, string Id) pick, Func<string, double> Score, CancellationToken c)
+    internal static async Task<Outcome> LaunchInstalled((string Name, string Id) pick, Func<string, double> Score, CancellationToken c)
     {
         var link = Path.IsPathFullyQualified(pick.Id) && pick.Id.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase);
         var emulator = link && Path.GetFileName(pick.Id).Contains("BlueStacks App Player", StringComparison.OrdinalIgnoreCase);
         c.ThrowIfCancellationRequested();
         using var display = emulator ? EmulatorLaunch.Observe(pick.Id) : null;
+        var executable = link && !emulator ? ReusableExecutable(pick.Id) : null;
+        bool Eligible(Win32Window w) => !Desk.Own.Contains(w.Pid) && !IsPrivateBrowserWindow(w.App, w.Title);
+        bool Exact(Win32Window w) => executable != null && executable.Equals(w.Path, StringComparison.OrdinalIgnoreCase);
+        if (executable != null && Desk.All().FirstOrDefault(w => Eligible(w) && Exact(w)) is { } existing)
+        {
+            var visible = await Desk.Present(existing, c);
+            return new(visible, visible ? $"{pick.Name} está al frente." : $"No pude traer {pick.Name} al frente.",
+                visible, new { existing.App, existing.Pid, already = true });
+        }
+        int? started;
         try
         {
             var start = link ? new ProcessStartInfo(pick.Id) { UseShellExecute = true } :
                 new ProcessStartInfo("explorer.exe") { UseShellExecute = false, ArgumentList = { $"shell:AppsFolder\\{pick.Id}" } };
             c.ThrowIfCancellationRequested();
-            Process.Start(start)?.Dispose();
+            using var process = Process.Start(start);
+            started = link ? process?.Id : null;
         }
         catch (Exception e) when (e is System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException)
         { return new(false, $"Windows no pudo abrir {pick.Name}: {e.Message}"); }
@@ -465,17 +480,18 @@ public sealed partial class HandsService(IPointer? pointer = null)
         for (var w = Stopwatch.StartNew(); w.Elapsed < TimeSpan.FromSeconds(12);)
         {
             await Task.Delay(120, c);
-            var windows = Desk.All().Where(x => !Desk.Own.Contains(x.Pid)).ToList();
-            var n = windows.FirstOrDefault(x => Score(Desk.Name(x)) >= .9 || Score(x.App) >= .9 ||
+            var windows = Desk.All().Where(Eligible).ToList();
+            var n = windows.FirstOrDefault(x => x.Pid == started && !emulator) ?? windows.FirstOrDefault(Exact) ??
+                windows.FirstOrDefault(x => Score(Desk.Name(x)) >= .9 || Score(x.App) >= .9 ||
                 (emulator && x.App.Equals("HD-Player", StringComparison.OrdinalIgnoreCase) && Score(x.Title) >= .9));
             if (n != null)
             {
-                var focused = await Desk.Focus(n.Handle, c);
+                var focused = await Desk.Present(n, c);
                 return new(true, focused ? $"{pick.Name} está al frente." : $"{pick.Name} está abierto en segundo plano.", focused, new { n.Title, n.App, ms = w.ElapsedMilliseconds });
             }
             if (emulator && w.ElapsedMilliseconds > 1800 && windows.FirstOrDefault(x => x.App.Equals("HD-Player", StringComparison.OrdinalIgnoreCase)) is { } player)
             {
-                await Desk.Focus(player.Handle, c);
+                await Desk.Present(player, c);
                 return new(true, $"Abrí BlueStacks con el acceso de {pick.Name}. Aún no puedo confirmar que cargó la aplicación.", false);
             }
         }
@@ -496,21 +512,31 @@ public sealed partial class HandsService(IPointer? pointer = null)
         return start;
     }
 
-    public Task<Outcome> BraveTab(CancellationToken c) => LaunchPage(null, true, c);
+    public Task<Outcome> BraveTab(CancellationToken c)
+    {
+        var browser = Desk.All().FirstOrDefault(w => PublicBrowser(w) && w.App.Equals("brave", StringComparison.OrdinalIgnoreCase));
+        return browser != null ? NewTab(browser, c) : LaunchPage(null, true, c);
+    }
 
-    public Task<Outcome> Browse(string url, CancellationToken c = default, bool brave = false)
+    public Task<Outcome> Browse(string url, CancellationToken c = default, bool brave = false, bool newTab = false)
     {
         if (!Uri.TryCreate(url.Contains("://") ? url : "https://" + url, UriKind.Absolute, out var u) || u.Scheme is not ("https" or "http") || u.Host.Length == 0)
             return Task.FromResult(new Outcome(false, "Dirección web no válida."));
-        return LaunchPage(u, brave || u.Host is "agent.minimax.io" or "www.minimax.io" or "minimax.io" or "www.minimax.ai" or "minimax.ai", c);
+        return LaunchPage(u, brave || u.Host is "agent.minimax.io" or "www.minimax.io" or "minimax.io" or "www.minimax.ai" or "minimax.ai", c, newTab);
     }
 
-    static async Task<Outcome> LaunchPage(Uri? page, bool brave, CancellationToken c)
+    static async Task<Outcome> LaunchPage(Uri? page, bool brave, CancellationToken c, bool newTab = false)
     {
         c.ThrowIfCancellationRequested();
-        bool Target(Win32Window w) => !Desk.Own.Contains(w.Pid) && (brave
-            ? w.App.Equals("brave", StringComparison.OrdinalIgnoreCase) : Browser(w.Handle));
-        var before = Desk.All().Where(Target).ToDictionary(w => w.Handle, w => w.Title);
+        bool Target(Win32Window w) => PublicBrowser(w) && (!brave || w.App.Equals("brave", StringComparison.OrdinalIgnoreCase));
+        var windows = Desk.All().Where(Target).ToArray();
+        var before = windows.ToDictionary(w => w.Handle, w => (w.Pid, w.Title));
+        if (page != null && !newTab)
+        {
+            foreach (var w in windows)
+                if (await AtPage(w, page, c)) return await PresentPage(w, page, c);
+        }
+        c.ThrowIfCancellationRequested();
         ProcessStartInfo start;
         if (brave)
         {
@@ -522,16 +548,27 @@ public sealed partial class HandsService(IPointer? pointer = null)
         catch (System.ComponentModel.Win32Exception) { return new(false, brave ? "No pude iniciar Brave." : "No pude abrir el navegador."); }
 
         var label = page?.Host ?? "una pestaña nueva";
-        for (int i = 0; i < 40; i++)
+        var timer = Stopwatch.StartNew();
+        while (timer.Elapsed < TimeSpan.FromSeconds(8))
         {
-            await Task.Delay(110, c);
-            var changed = Desk.All().FirstOrDefault(w => Target(w) &&
-                (!before.TryGetValue(w.Handle, out var title) || title != w.Title));
-            if (changed == null) continue;
-            if (Desk.Front()?.Handle != changed.Handle) await Desk.Focus(changed.Handle, c);
-            return new(true, brave ? $"Abrí {label} en Brave." : $"Opened {label}.", true, new { changed.Title });
+            await Task.Delay(150, c);
+            foreach (var w in Desk.All().Where(Target))
+            {
+                var changed = !before.TryGetValue(w.Handle, out var old) || old != (w.Pid, w.Title);
+                if (!changed && !Desk.InFront(w)) continue;
+                if (page != null)
+                {
+                    if (await AtPage(w, page, c)) return await PresentPage(w, page, c);
+                }
+                else if (changed && await Desk.Present(w, c))
+                {
+                    var tabs = await Within(() => AllNativeTabs(w.Handle, c), 1000, c);
+                    if (tabs?.Count > 0 && Desk.InFront(w))
+                        return new(true, "Brave está al frente con una pestaña.", true, new { w.Pid });
+                }
+            }
         }
-        return new(true, $"Pedí a {(brave ? "Brave" : "tu navegador")} que abriera {label}, pero no pude verificarlo.", false);
+        return new(true, $"Pedí abrir {label}. No pude verificar el destino al frente.", false);
     }
 
     public static async Task<Outcome> Media(bool play, CancellationToken c = default)
